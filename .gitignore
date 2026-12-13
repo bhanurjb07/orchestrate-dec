@@ -1,0 +1,15 @@
+# Challenge transcript and generated submission files
+/log.txt
+/output.csv
+/code.zip
+/chat_transcript.zip
+/agent-trace/
+/agent-trace.zip
+/submission-stage/
+
+# Secrets and local state
+.env
+runs/
+cache/
+__pycache__/
+.venv/

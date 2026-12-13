@@ -1,0 +1,55 @@
+# Campaign allocation agent: solution README
+
+Status: setup only. The agent and evaluator are not implemented yet.
+Data findings, confirmed formulas and open questions are in [`../docs/data_notes.md`](../docs/data_notes.md).
+
+## Planned architecture
+
+```
+marketing_requests.csv ─► agent loop (LLM) ─► read-only tools ─► evidence bundle
+                                   │
+                                   ▼
+                     deterministic metrics (Python)
+                                   │
+                                   ▼
+                     gate: budget, eligibility, caps, secondary limit
+                                   │
+                                   ▼
+                        output.csv row + agent trace
+```
+
+1. **LLM agent investigates.** For each request it reads the brief and the question, then calls
+   read-only tools: scopes for the case, deliveries, ads and creatives, outcome and secondary reports,
+   A/B tests, video segments, ad limits and peer ads. Every tool applies the `as_of` cutoff itself,
+   so the model never sees evidence from after the cutoff. The LLM's work is judgement: reading the
+   question's extra rules, interpreting creatives, and drafting the creative recommendations,
+   comparisons and rationale.
+2. **Deterministic Python computes the numbers.** Cost per outcome, net value, outcome counts,
+   secondary rates, statuses (confirmed/pending/…), `meets_limit`, test cost and feasibility. The LLM
+   does no arithmetic. It quotes the computed values.
+3. **A gate checks the decision.** Before a row is written, Python verifies that every allocation is
+   in an eligible scope, within the scope cap and the effective ad limit, funds only ads whose
+   secondary metric is confirmed and within the limit, and that allocations plus unallocated equal the
+   budget. A failed check is sent back to the agent or the allocation is clamped, and the trace
+   records it.
+4. **Evaluator.** `evaluation/main.py` replays the traces and grades evidence, reasoning and decision
+   for each case. It writes `evaluation/evaluation.md` and `evaluation/usage_report.md`.
+
+## Layout
+
+| path | purpose |
+| --- | --- |
+| `agent/` | agent loop, tools, metrics and gate (to be written) |
+| `evaluation/` | evaluator and its reports |
+| `scripts/explore.py` | read-only dataset explorer (standard library only) |
+| `tests/` | pytest tests for metrics and gate, checked against `sample_output.csv` |
+| `main.py` | entry point that will write `../output.csv` |
+
+## Setup
+
+```
+python -m venv .venv
+.venv\Scripts\activate        # Windows; use `source .venv/bin/activate` on macOS/Linux
+pip install -r code/requirements.txt
+python code/scripts/explore.py --joins
+```
