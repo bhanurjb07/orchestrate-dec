@@ -53,3 +53,12 @@ python -m venv .venv
 pip install -r code/requirements.txt
 python code/scripts/explore.py --joins
 ```
+
+## LLM runtime (Gemini)
+
+Settings come from environment variables or `code/.env` (copy `code/.env.example`; never commit a key).
+`agent/llm.py` is the transport: response cache (`code/cache/llm_calls.jsonl`, `LLM_OFFLINE=1` replays
+it with no network), per-model rate limit, retries on 429/500/503/timeouts, a USD budget with a
+circuit breaker, and usage receipts in `code/runs/<run_id>/usage.jsonl`. Prices come only from
+`code/config/prices.json` (placeholders until verified). Manual live check:
+`python code/scripts/llm_smoke.py`.

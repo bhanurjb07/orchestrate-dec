@@ -1,0 +1,269 @@
+"""Tests for the Gemini transport (agent/llm.py) with a fake SDK client: no network, no key."""
+
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from google.genai import errors, types  # noqa: E402
+
+from agent.config import Config, parse_env_file  # noqa: E402
+from agent.llm import (BudgetExceeded, CacheMiss, GeminiClient, ProviderUnavailable,  # noqa: E402
+                       ResponseCache, function_declarations, usage_summary)
+from agent.tools import tool_specs  # noqa: E402
+
+SECRET = "AIza-TEST-SECRET-KEY-0123456789"
+PRICES = {"default": {"input_per_1m_usd": 1.0, "output_per_1m_usd": 2.0}, "models": {}}
+SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+SIGNATURE = b"\x00\x01opaque-thought-signature\xff"
+
+
+def reply(parts: list[dict], prompt: int = 100, output: int = 20, thoughts: int = 5) -> types.GenerateContentResponse:
+    """A fake SDK response with the given model parts."""
+    return types.GenerateContentResponse.model_validate({
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finish_reason": "STOP"}],
+        "usage_metadata": {"prompt_token_count": prompt, "candidates_token_count": output,
+                           "thoughts_token_count": thoughts, "cached_content_token_count": 0}})
+
+
+def api_error(code: int, retry_delay: str | None = None) -> errors.APIError:
+    """An SDK error as the API would raise it."""
+    details = [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry_delay}] if retry_delay else []
+    cls = errors.ClientError if code < 500 else errors.ServerError
+    return cls(code, {"error": {"code": code, "message": f"fake {code}", "status": "X", "details": details}})
+
+
+class FakeSDK:
+    """Stands in for genai.Client: returns or raises scripted results and records calls."""
+
+    def __init__(self, *results) -> None:
+        self.results = list(results)
+        self.calls: list[dict] = []
+        self.models = self
+
+    def generate_content(self, model, contents, config):
+        """Pop the next scripted result."""
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+@pytest.fixture
+def make(tmp_path):
+    """Build a client on a fake SDK with temp cache and runs dirs."""
+    sleeps: list[float] = []
+
+    def build(*results, **overrides):
+        config = replace(Config(api_key=SECRET, rpm=0, cache_path=tmp_path / "cache" / "llm.jsonl"), **overrides)
+        sdk = FakeSDK(*results)
+        client = GeminiClient(config, prices=PRICES, sdk_client=sdk, run_id="t", runs_dir=tmp_path / "runs",
+                              sleep=sleeps.append, rng=lambda: 0.5)
+        return client, sdk
+
+    build.sleeps = sleeps
+    return build
+
+
+def ask(client: GeminiClient, text: str = "hi", **kw):
+    """One generate call with fixed arguments."""
+    return client.generate("gemini-test", "system", [text], purpose="test", **kw)
+
+
+def receipts(client: GeminiClient) -> list[dict]:
+    """Live-call receipts written so far."""
+    path = client.run_dir / "usage.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+# ---------- cache ----------
+
+def test_cache_hit_is_identical_and_not_billed(make) -> None:
+    client, sdk = make(reply([{"text": '{"ok": true}'}]))
+    live = ask(client, response_schema=SCHEMA)
+    cached = ask(client, response_schema=SCHEMA)
+    assert len(sdk.calls) == 1
+    assert (live.from_cache, cached.from_cache) == (False, True)
+    assert cached.parsed == live.parsed == {"ok": True}
+    assert (cached.text, cached.usage, cached.function_calls) == (live.text, live.usage, live.function_calls)
+    assert cached.content == live.content
+    assert len(receipts(client)) == 1
+    summary = usage_summary(client.run_dir)["total"]
+    assert summary["calls"] == 1 and summary["cache_hits"] == 1
+    assert summary["cost_usd"] == pytest.approx((100 * 1 + 25 * 2) / 1e6)
+
+
+def test_cache_survives_restart_and_truncated_line(make, tmp_path) -> None:
+    client, _ = make(reply([{"text": "a"}]))
+    ask(client)
+    with client.cache.path.open("a", encoding="utf-8") as f:
+        f.write('{"key": "half-writ')
+    reloaded = ResponseCache(client.cache.path)
+    assert len(reloaded._records) == 1
+    second, sdk = make(reply([{"text": "b"}]))
+    assert ask(second).from_cache
+    ask(second, "other prompt")
+    assert len(sdk.calls) == 1 and len(ResponseCache(client.cache.path)._records) == 2
+
+
+def test_offline_miss_raises_without_calling(make) -> None:
+    client, sdk = make(reply([{"text": "x"}]), offline=True)
+    with pytest.raises(CacheMiss):
+        ask(client)
+    assert sdk.calls == []
+
+
+def test_function_call_with_thought_signature_round_trips(make) -> None:
+    parts = [{"function_call": {"name": "get_request", "args": {}, "id": "call-1"},
+              "thought_signature": SIGNATURE}]
+    client, _ = make(reply(parts))
+    live = ask(client, tools=tool_specs())
+    assert live.function_calls == [{"name": "get_request", "args": {}, "id": "call-1"}]
+    reloaded, sdk = make()
+    cached = ask(reloaded, tools=tool_specs())
+    assert cached.from_cache and sdk.calls == []
+    part = cached.content.parts[0]
+    assert part.thought_signature == SIGNATURE
+    assert cached.content == live.content
+    assert isinstance(cached.content, types.Content)
+
+
+# ---------- retries, budget, circuit ----------
+
+def test_429_then_success_retries_and_records_attempts(make) -> None:
+    client, sdk = make(api_error(429, "7s"), reply([{"text": "ok"}]))
+    response = ask(client)
+    assert response.attempts == 2 and len(sdk.calls) == 2
+    assert make.sleeps == [7.0]  # the API's retry delay beats our 1 s backoff
+    assert receipts(client)[0]["attempts"] == 2
+
+
+def test_timeout_is_retried(make) -> None:
+    client, _ = make(TimeoutError("slow"), reply([{"text": "ok"}]))
+    assert ask(client).attempts == 2
+
+
+@pytest.mark.parametrize("code", [400, 401, 403])
+def test_client_errors_do_not_retry(make, code) -> None:
+    client, sdk = make(api_error(code), reply([{"text": "never"}]))
+    with pytest.raises(errors.APIError):
+        ask(client)
+    assert len(sdk.calls) == 1 and make.sleeps == []
+    assert client.ledger.consecutive_failures == 0
+
+
+def test_gives_up_after_max_retries(make) -> None:
+    client, sdk = make(*[api_error(503)] * 3, max_retries=2)
+    with pytest.raises(errors.ServerError):
+        ask(client)
+    assert len(sdk.calls) == 3 and len(make.sleeps) == 2
+
+
+def test_budget_refusal_happens_before_the_call(make) -> None:
+    client, sdk = make(reply([{"text": "x"}]), budget_usd=0.0001)
+    with pytest.raises(BudgetExceeded):
+        ask(client, max_output_tokens=8192)
+    assert sdk.calls == [] and client.ledger.reserved_usd == 0
+
+
+def test_budget_counts_actual_spend(make) -> None:
+    big = reply([{"text": "x"}], prompt=2_000_000, output=0, thoughts=0)  # $2 at $1/1M input
+    client, sdk = make(big, big, reply([{"text": "z"}]), budget_usd=3.0)
+    ask(client, "one")
+    with pytest.raises(BudgetExceeded):
+        ask(client, "two", max_output_tokens=600_000)  # 2 + 1.2 > 3
+    assert len(sdk.calls) == 1 and client.ledger.spent_usd == pytest.approx(2.0)
+
+
+def test_circuit_opens_after_three_failures(make) -> None:
+    client, sdk = make(*[api_error(500)] * 3, reply([{"text": "never"}]), max_retries=0)
+    for i in range(3):
+        with pytest.raises(errors.ServerError):
+            ask(client, f"q{i}")
+    with pytest.raises(ProviderUnavailable):
+        ask(client, "q3")
+    assert len(sdk.calls) == 3
+
+
+def test_success_resets_failure_count(make) -> None:
+    client, _ = make(api_error(500), api_error(500), reply([{"text": "ok"}]), api_error(500),
+                     reply([{"text": "ok"}]), max_retries=0)
+    for i in range(2):
+        with pytest.raises(errors.ServerError):
+            ask(client, f"a{i}")
+    ask(client, "b")
+    with pytest.raises(errors.ServerError):
+        ask(client, "c")
+    assert ask(client, "d").text == "ok"
+
+
+# ---------- request shape ----------
+
+def test_tool_specs_become_one_declaration_each() -> None:
+    specs = tool_specs()
+    declarations = function_declarations(specs)
+    assert [d.name for d in declarations] == [s["name"] for s in specs]
+    assert all(isinstance(d, types.FunctionDeclaration) for d in declarations)
+    by_name = {d.name: d for d in declarations}
+    assert by_name["get_request"].parameters is None
+    assert by_name["get_ad"].parameters.required == ["ad_id"]
+    assert by_name["simulate_allocation"].parameters.properties["scope_priority"].nullable is True
+
+
+def test_request_disables_automatic_function_calling(make) -> None:
+    client, sdk = make(reply([{"text": '{"ok": false}'}]))
+    ask(client, tools=tool_specs(), response_schema=SCHEMA)
+    config = sdk.calls[0]["config"]
+    assert config.automatic_function_calling.disable is True
+    assert len(config.tools[0].function_declarations) == len(tool_specs())
+    assert config.response_mime_type == "application/json"
+    assert config.system_instruction == "system" and config.temperature == 0
+
+
+def test_thought_parts_are_not_text(make) -> None:
+    client, _ = make(reply([{"text": "thinking...", "thought": True}, {"text": "answer"}]))
+    assert ask(client).text == "answer"
+
+
+# ---------- secrets and config ----------
+
+def test_api_key_never_written(make, tmp_path) -> None:
+    client, _ = make(reply([{"text": "a"}]), api_error(400), api_error(429), reply([{"text": "b"}]))
+    ask(client, "one")
+    with pytest.raises(errors.APIError):
+        ask(client, "two")
+    ask(client, "three")
+    ask(client, "one")  # cache hit
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files
+    assert all(SECRET not in p.read_text(encoding="utf-8") for p in files)
+    assert SECRET not in repr(client.config)
+
+
+def test_config_from_env_and_env_file() -> None:
+    parsed = parse_env_file("# comment\nGEMINI_API_KEY='k'\nexport LLM_RPM=3\nbad line\nLLM_OFFLINE=1\n")
+    assert parsed == {"GEMINI_API_KEY": "k", "LLM_RPM": "3", "LLM_OFFLINE": "1"}
+    config = Config.from_env(parsed)
+    assert (config.api_key, config.rpm, config.offline, config.agent_model) == ("k", 3, True, "gemini-3.7-flash")
+    defaults = Config.from_env({})
+    assert defaults.api_key is None and defaults.budget_usd == 5 and defaults.cache_path.name == "llm_calls.jsonl"
+
+
+def test_rate_limiter_waits_per_model() -> None:
+    from agent.llm import RateLimiter
+    now = [0.0]
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    limiter = RateLimiter(2, clock=lambda: now[0], sleep=sleep)
+    limiter.acquire("a"); limiter.acquire("a"); limiter.acquire("b")  # noqa: E702
+    assert waits == []
+    limiter.acquire("a")
+    assert waits == [60.0] and now[0] == 60.0
