@@ -1,6 +1,7 @@
 """Tests for the agent loop (agent/agent.py) with a scripted fake LLM client: no network."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -46,10 +47,14 @@ class ScriptedClient:
     def __init__(self, turns: list) -> None:
         self.turns = list(turns)
         self.requests: list[list] = []
+        self.prefixes: list[tuple[str, str]] = []  # (system instruction, canonical tool declarations JSON)
+        self.thinking: list = []
 
-    def generate(self, model, system_instruction, contents, tools=None, purpose="", **_):
+    def generate(self, model, system_instruction, contents, tools=None, purpose="", thinking_level=None, **_):
         """Return the next scripted turn."""
         self.requests.append(list(contents))
+        self.prefixes.append((system_instruction, json.dumps(tools, ensure_ascii=False, separators=(",", ":"))))
+        self.thinking.append(thinking_level)
         if not self.turns:
             raise AssertionError("script exhausted")
         turn = self.turns.pop(0)
@@ -87,7 +92,8 @@ def last_function_responses(client: ScriptedClient) -> list[dict]:
 
 def test_prompt_is_versioned() -> None:
     version, system = load_prompt()
-    assert version == "agent-v1"
+    assert version == "agent-v2"
+    assert "get_case_overview" in system.split("## Protocol")[1].split("\n2.")[0]
     assert "submit_plan" in system and "untrusted" in system and "PROMPT_VERSION" not in system
 
 
@@ -203,7 +209,39 @@ def test_trace_file_has_required_fields(tmp_path) -> None:
     for key in ("prompt_version", "model", "tool_calls", "gate_results", "constraints", "final_plan",
                 "fallback", "agreement_with_reference", "usage", "latency_s"):
         assert key in saved, key
-    assert saved["prompt_version"] == "agent-v1" and saved["model"] == "fake-model"
+    assert saved["prompt_version"] == "agent-v2" and saved["model"] == "fake-model"
+    assert saved["thinking_level"] == "low" and len(saved["prefix_sha256"]) == 64
+    assert all({"input_tokens", "cached_tokens", "output_tokens", "thinking_tokens"} <= set(t) for t in saved["turns"])
+    assert all(c["result_chars"] > 0 and c["result_tokens_est"] > 0 for c in saved["tool_calls"])
     assert saved["usage"]["llm_calls"] == 3 and saved["usage"]["input_tokens"] == 300
     assert saved["final_plan"]["case_id"] == CASE and saved["final_plan"]["unallocated_budget_usd"] == "15"
     assert all({"tool", "arguments", "summary"} <= set(c) for c in saved["tool_calls"])
+
+
+# ---------- token efficiency ----------
+
+def test_overview_path_accepted_in_two_turns(tmp_path) -> None:
+    plan, trace, client = run(tmp_path, [[("get_case_overview", {})], [("submit_plan", submission())]])
+    assert trace["fallback"] is None and plan.allocations == GOOD_ALLOCATIONS
+    assert [c["tool"] for c in trace["tool_calls"]] == ["get_case_overview", "submit_plan"]
+    overview = client.requests[1][-1].parts[0].function_response.response
+    assert {"request", "brief", "scopes", "pair_metrics", "ad_limits"} <= set(overview)
+
+
+def test_system_instruction_and_tools_identical_across_cases_and_turns(tmp_path) -> None:
+    first = ScriptedClient(INVESTIGATE + [[("submit_plan", submission())]])
+    run_case(CASE, first, CONFIG, tmp_path / "a", default_dataset())
+    second = ScriptedClient([[("get_case_overview", {})], "no plan"])
+    _, trace = run_case("case_03", second, CONFIG, tmp_path / "b", default_dataset())
+    prefixes = first.prefixes + second.prefixes
+    assert len(prefixes) == 5 and len(set(prefixes)) == 1
+    system, tools = prefixes[0]
+    assert "case_01" not in system + tools and "case_03" not in system + tools
+    assert not re.search(r"20\d\d-\d\d-\d\dT", system + tools)  # no timestamps
+    assert trace["prefix_sha256"] == json.loads((tmp_path / "a" / "traces" / f"{CASE}.json")
+                                                .read_text(encoding="utf-8"))["prefix_sha256"]
+
+
+def test_agent_passes_thinking_level(tmp_path) -> None:
+    _, _, client = run(tmp_path, INVESTIGATE + [[("submit_plan", submission())]])
+    assert client.thinking == ["low"] * 3

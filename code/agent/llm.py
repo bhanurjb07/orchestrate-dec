@@ -64,10 +64,16 @@ def load_prices(path: Path = PRICES_FILE) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def estimate_cost(prices: dict, model: str, input_tokens: int, output_tokens: int) -> float:
-    """USD cost of a call; output_tokens must already include thinking tokens."""
+def estimate_cost(prices: dict, model: str, input_tokens: int, output_tokens: int,
+                  cached_tokens: int = 0) -> float:
+    """USD cost of a call. input_tokens is the whole prompt (prompt_token_count); cached_tokens is the
+    part of it served from Gemini's cache, billed at the cached rate (the input rate when none is
+    listed). output_tokens must already include thinking tokens."""
     rate = prices.get("models", {}).get(model) or prices["default"]
-    return (input_tokens * rate["input_per_1m_usd"] + output_tokens * rate["output_per_1m_usd"]) / 1e6
+    cached = min(max(cached_tokens, 0), input_tokens)
+    cached_rate = rate.get("cached_input_per_1m_usd", rate["input_per_1m_usd"])
+    return ((input_tokens - cached) * rate["input_per_1m_usd"] + cached * cached_rate
+            + output_tokens * rate["output_per_1m_usd"]) / 1e6
 
 
 # ---------- serialisation ----------
@@ -84,10 +90,14 @@ def jsonable(value: Any) -> Any:
 
 
 def cache_key(model: str, system_instruction: str | None, contents: Any, tools: Any,
-              schema: Any, temperature: float, max_output_tokens: int) -> str:
-    """sha256 over the canonical JSON of everything that shapes the reply."""
-    blob = json.dumps([model, system_instruction, jsonable(contents), tools, schema, temperature,
-                       max_output_tokens], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+              schema: Any, temperature: float, max_output_tokens: int,
+              thinking_level: str | None = None) -> str:
+    """sha256 over the canonical JSON of everything that shapes the reply. thinking_level joins the
+    key only when set, so keys of calls without one are unchanged."""
+    parts = [model, system_instruction, jsonable(contents), tools, schema, temperature, max_output_tokens]
+    if thinking_level is not None:
+        parts.append({"thinking_level": thinking_level})
+    blob = json.dumps(parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -257,10 +267,12 @@ class GeminiClient:
 
     def generate(self, model: str, system_instruction: str | None, contents: Any,
                  tools: list[dict] | None = None, response_schema: dict | None = None,
-                 temperature: float = 0, max_output_tokens: int = 8192, purpose: str = "") -> LLMResponse:
-        """One model turn. tools are neutral specs (tools.tool_specs()); the caller runs them."""
+                 temperature: float = 0, max_output_tokens: int = 8192, purpose: str = "",
+                 thinking_level: str | None = None) -> LLMResponse:
+        """One model turn. tools are neutral specs (tools.tool_specs()); the caller runs them.
+        thinking_level (minimal/low/medium/high) goes to Gemini's thinking config; None = model default."""
         key = cache_key(model, system_instruction, contents, tools, response_schema, temperature,
-                        max_output_tokens)
+                        max_output_tokens, thinking_level)
         record = self.cache.get(key)
         if record is not None:
             self._receipt("cache_hits.jsonl", {"model": model, "purpose": purpose, "key": key[:16],
@@ -274,14 +286,15 @@ class GeminiClient:
         self._reserve(estimate)
         try:
             response = self._call_with_retries(model, contents, self._generate_config(
-                system_instruction, tools, response_schema, temperature, max_output_tokens),
+                system_instruction, tools, response_schema, temperature, max_output_tokens, thinking_level),
                 response_schema is not None)
         finally:
             with self.ledger.lock:
                 self.ledger.reserved_usd -= estimate
 
         u = response.usage
-        cost = estimate_cost(self.prices, model, u["input_tokens"], u["output_tokens"] + u["thinking_tokens"])
+        cost = estimate_cost(self.prices, model, u["input_tokens"], u["output_tokens"] + u["thinking_tokens"],
+                             u["cached_tokens"])
         with self.ledger.lock:
             self.ledger.spent_usd += cost
         self.cache.put({"key": key, "model": model, "created": _now(), "usage": u,
@@ -294,12 +307,14 @@ class GeminiClient:
 
     def _generate_config(self, system_instruction: str | None, tools: list[dict] | None,
                          response_schema: dict | None, temperature: float,
-                         max_output_tokens: int) -> types.GenerateContentConfig:
+                         max_output_tokens: int, thinking_level: str | None = None) -> types.GenerateContentConfig:
         """The SDK request config with automatic function calling disabled."""
         config = types.GenerateContentConfig(
             system_instruction=system_instruction, temperature=temperature,
             max_output_tokens=max_output_tokens,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
+        if thinking_level is not None:
+            config.thinking_config = types.ThinkingConfig(thinking_level=thinking_level.upper())
         if tools:
             config.tools = [types.Tool(function_declarations=function_declarations(tools))]
         if response_schema is not None:

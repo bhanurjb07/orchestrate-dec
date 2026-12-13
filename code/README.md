@@ -60,8 +60,10 @@ Settings come from environment variables or `code/.env` (copy `code/.env.example
 `agent/llm.py` is the transport: response cache (`code/cache/llm_calls.jsonl`, `LLM_OFFLINE=1` replays
 it with no network), per-model rate limit, retries on 429/500/503/timeouts, a USD budget with a
 circuit breaker, and usage receipts in `code/runs/<run_id>/usage.jsonl`. Prices come only from
-`code/config/prices.json` (placeholders until verified). Manual live check:
-`python code/scripts/llm_smoke.py`.
+`code/config/prices.json` (gemini-3.7-flash verified 2026-12-13; cached input tokens are billed at the
+cached rate; gemini-3.5-flash-lite is still a placeholder). `AGENT_THINKING_LEVEL` (default `low`) sets
+the agent model's thinking level. Manual live check: `python code/scripts/llm_smoke.py`.
+Token use of a run: `python code/scripts/token_report.py code/runs/<run_id>` (notes in `docs/token_notes.md`).
 
 ## Running the agent
 

@@ -18,6 +18,7 @@ pytestmark = pytest.mark.skipif(not (DEFAULT_DATASET / "ads.sqlite").exists(), r
 
 GEMINI_KEYWORDS = {"type", "properties", "required", "items", "enum", "description", "nullable"}
 GEMINI_TYPES = {"object", "string", "number", "integer", "boolean", "array"}
+SECTION_TOOLS = ("get_request", "get_brief", "list_scopes", "get_pair_metrics", "get_ad_limits")
 NO_CONSTRAINTS = {"excluded_scopes": [], "scope_caps": [], "per_ad_values": [],
                   "scope_priority": None, "test_prices": None, "test_result_needed_by": None}
 
@@ -33,8 +34,8 @@ def all_calls(session: CaseSession) -> list[tuple[str, dict]]:
     ev = session.evidence
     deliveries = [d.delivery_id for d in ev.deliveries + ev.peers.deliveries]
     ads = [a.ad_id for a in ev.ads + ev.peers.ads]
-    calls = [(name, {}) for name in ("get_request", "get_brief", "list_scopes", "get_pair_metrics",
-                                     "get_ad_limits", "get_comparisons", "get_peer_benchmarks")]
+    calls = [(name, {}) for name in ("get_case_overview", "get_request", "get_brief", "list_scopes",
+                                     "get_pair_metrics", "get_ad_limits", "get_comparisons", "get_peer_benchmarks")]
     calls += [("get_delivery_reports", {"delivery_id": d}) for d in deliveries]
     calls += [("get_video_segments", {"delivery_id": d}) for d in deliveries]
     calls += [("get_ad", {"ad_id": a}) for a in ads]
@@ -186,14 +187,104 @@ def after_cutoff_ids(session: CaseSession) -> set[str]:
     if r.source == "sample"])
 def test_no_tool_leaks_after_cutoff_records(dataset, case_id) -> None:
     session = CaseSession(dataset, case_id)
-    output = json.dumps([session.call(name, args) for name, args in all_calls(session)], ensure_ascii=False)
+    separate = CaseSession(dataset, case_id)  # the single-section tools, before any overview
+    singles = [separate.call(name) for name in SECTION_TOOLS]
+    output = json.dumps([session.call(name, args) for name, args in all_calls(session)] + singles,
+                        ensure_ascii=False)
     hidden = after_cutoff_ids(session)
     leaked = [i for i in hidden if re.search(rf"(?<![\w-]){re.escape(i)}(?![\w])", output)]
     assert leaked == []
-    assert not hidden & session.seen
+    assert not hidden & (session.seen | separate.seen)
     visible_reasons = {l.reason for l in session.evidence.ad_limits.in_force + session.evidence.ad_limits.future_effective}
     late_reasons = {l.reason for l in session.evidence.ad_limits.reported_after_cutoff} - visible_reasons
     assert [r for r in late_reasons if r and json.dumps(r, ensure_ascii=False)[1:-1] in output] == []
     as_of = session.evidence.request.as_of.isoformat()
     late_dates = re.findall(r'"reported_on": "(\d{4}-\d{2}-\d{2})"', output)
     assert all(d <= as_of for d in late_dates)
+
+
+# ---------- compact payloads ----------
+
+def empties(value, path: str = "$", keep_lists: int = 1) -> list[str]:
+    """Paths of None values, empty strings/dicts and nested empty lists, and floats with over 2 dp."""
+    found = []
+    if value is None or (value in ("", {}) and not isinstance(value, bool)):
+        return [path]
+    if isinstance(value, float) and round(value, 2) != value:
+        return [f"{path}={value}"]
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(v, list) and not v and keep_lists <= 0:
+                found.append(f"{path}.{k}")
+            found += empties(v, f"{path}.{k}", keep_lists - 1)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found += empties(v, f"{path}[{i}]", 0)
+    return found
+
+
+SAMPLE_CASES = [cid for cid, r in (Dataset().requests.items() if (DEFAULT_DATASET / "ads.sqlite").exists() else [])
+                if r.source == "sample"]
+
+
+@pytest.mark.parametrize("case_id", SAMPLE_CASES)
+def test_tool_payloads_have_no_null_values(dataset, case_id) -> None:
+    session, separate = CaseSession(dataset, case_id), CaseSession(dataset, case_id)
+    results = [(n, session.call(n, a)) for n, a in all_calls(session)]
+    results += [(n, separate.call(n)) for n in SECTION_TOOLS]
+    for name, result in results:
+        problems = empties(result, keep_lists=2 if name == "get_case_overview" else 1)
+        assert problems == [], (name, problems)
+
+
+def test_overview_matches_the_single_section_tools(dataset) -> None:
+    overview = CaseSession(dataset, "case_01").call("get_case_overview")
+    single = CaseSession(dataset, "case_01")
+    request, brief, scopes, metrics, limits = (single.call(n) for n in SECTION_TOOLS)
+    assert overview["request"] == {**request, "question": request["question"]["text"]}
+    assert overview["brief"] == brief["brief"]["text"]
+    assert overview["scopes"] == scopes["scopes"]
+    assert overview["pair_metrics"] == metrics and overview["ad_limits"] == limits
+    assert "Untrusted" in overview["untrusted"]
+    assert CaseSession(dataset, "case_01").call("get_case_overview") == overview
+
+
+def test_overview_seen_ids_equal_single_tools(dataset) -> None:
+    overview, single = CaseSession(dataset, "case_03"), CaseSession(dataset, "case_03")
+    overview.call("get_case_overview")
+    for name in SECTION_TOOLS:
+        single.call(name)
+    assert overview.seen == single.seen and "case_03" in overview.seen
+
+
+def test_repeated_data_is_a_pointer(dataset) -> None:
+    session = CaseSession(dataset, "case_01")
+    session.call("get_case_overview")
+    again = session.call("get_pair_metrics")
+    assert set(again) == {"already_returned"} and "get_case_overview" in again["already_returned"]
+    first = session.call("get_delivery_reports", {"delivery_id": "delivery_04"})
+    assert "outcome_reports" in first
+    assert set(session.call("get_delivery_reports", {"delivery_id": "delivery_04"})) == {"already_returned"}
+    assert "error" in session.call("get_ad", {"ad_id": "ad_999"})
+    assert "error" in session.call("get_ad", {"ad_id": "ad_999"})  # errors are never deduplicated
+
+
+def test_pair_metrics_send_definitions_once(dataset) -> None:
+    result = CaseSession(dataset, "case_01").call("get_pair_metrics")
+    definitions = result["metric_definitions"]
+    assert definitions["primary"]["name"] and definitions["secondary"]["operator"] in ("<=", ">=")
+    assert all("name" not in p["primary"] and "limit" not in p["secondary"] for p in result["pairs"])
+    assert all(p["primary"]["status"] and p["primary"]["source_ids"] for p in result["pairs"])
+
+
+def test_compaction_keeps_every_number_the_plan_uses(dataset) -> None:
+    session = CaseSession(dataset, "case_01")
+    rows = {(p["ad_id"], p["scope_id"]): p for p in session.call("get_pair_metrics")["pairs"]}
+    for pair in session.pairs:
+        row = rows[(pair.ad_id, pair.scope_id)]
+        for side in ("primary", "secondary"):
+            metric = getattr(pair, side)
+            assert row[side].get("value") == (None if metric.value is None else round(metric.value, 2))
+            assert row[side]["status"] == metric.status
+            assert row[side].get("meets_limit") == metric.meets_limit
+            assert row[side].get("source_ids", []) == list(metric.source_ids)

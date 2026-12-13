@@ -33,6 +33,19 @@ def load_env_file(path: Path = ENV_FILE) -> None:
             os.environ.setdefault(key, value)
 
 
+THINKING_LEVELS = ("minimal", "low", "medium", "high")
+
+
+def _thinking_level(value: str | None) -> str | None:
+    """A Gemini thinking level, or None to leave the model default."""
+    level = (value or "").strip().lower()
+    if level in ("", "default", "none"):
+        return None
+    if level not in THINKING_LEVELS:
+        raise ValueError(f"AGENT_THINKING_LEVEL must be one of {THINKING_LEVELS} or 'default', not {value!r}")
+    return level
+
+
 @dataclass(frozen=True)
 class Config:
     """LLM runtime settings. The API key is excluded from repr so it never reaches logs."""
@@ -44,6 +57,7 @@ class Config:
     timeout_s: float = 120.0
     budget_usd: float = 5.0
     workers: int = 4
+    agent_thinking_level: str | None = "low"  # minimal / low / medium / high; "" or "default" = model default
     cache_path: Path = CODE_DIR / "cache" / "llm_calls.jsonl"
     offline: bool = False
 
@@ -65,6 +79,7 @@ class Config:
             timeout_s=float(get("LLM_TIMEOUT_S", cls.timeout_s)),
             budget_usd=float(get("LLM_BUDGET_USD", cls.budget_usd)),
             workers=int(get("LLM_WORKERS", cls.workers)),
+            agent_thinking_level=_thinking_level(get("AGENT_THINKING_LEVEL", cls.agent_thinking_level)),
             cache_path=cache if cache.is_absolute() else CODE_DIR / cache,
             offline=get("LLM_OFFLINE", "0").strip().lower() in ("1", "true", "yes"),
         )

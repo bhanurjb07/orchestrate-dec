@@ -12,7 +12,8 @@ from google.genai import errors, types  # noqa: E402
 
 from agent.config import Config, parse_env_file  # noqa: E402
 from agent.llm import (BudgetExceeded, CacheMiss, GeminiClient, ProviderUnavailable,  # noqa: E402
-                       ResponseCache, function_declarations, usage_summary)
+                       ResponseCache, cache_key, estimate_cost, function_declarations, load_prices,
+                       usage_summary)
 from agent.tools import tool_specs  # noqa: E402
 
 SECRET = "AIza-TEST-SECRET-KEY-0123456789"
@@ -21,12 +22,13 @@ SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required
 SIGNATURE = b"\x00\x01opaque-thought-signature\xff"
 
 
-def reply(parts: list[dict], prompt: int = 100, output: int = 20, thoughts: int = 5) -> types.GenerateContentResponse:
+def reply(parts: list[dict], prompt: int = 100, output: int = 20, thoughts: int = 5,
+          cached: int = 0) -> types.GenerateContentResponse:
     """A fake SDK response with the given model parts."""
     return types.GenerateContentResponse.model_validate({
         "candidates": [{"content": {"role": "model", "parts": parts}, "finish_reason": "STOP"}],
         "usage_metadata": {"prompt_token_count": prompt, "candidates_token_count": output,
-                           "thoughts_token_count": thoughts, "cached_content_token_count": 0}})
+                           "thoughts_token_count": thoughts, "cached_content_token_count": cached}})
 
 
 def api_error(code: int, retry_delay: str | None = None) -> errors.APIError:
@@ -267,3 +269,56 @@ def test_rate_limiter_waits_per_model() -> None:
     assert waits == []
     limiter.acquire("a")
     assert waits == [60.0] and now[0] == 60.0
+
+
+# ---------- prices, cached billing and thinking ----------
+
+def test_prices_file_has_verified_flash_rates() -> None:
+    prices = load_prices()
+    flash = prices["models"]["gemini-3.7-flash"]
+    assert (flash["input_per_1m_usd"], flash["output_per_1m_usd"], flash["cached_input_per_1m_usd"]) == (0.75, 3.75, 0.075)
+    assert flash["verified"] is True and flash["checked_on"] == "2026-12-13"
+    assert flash["source"] == "Gemini API paid tier, introductory rate through 2026-12-31"
+    assert prices["models"]["gemini-3.5-flash-lite"]["verified"] is False
+
+
+def test_cached_input_billed_at_cached_rate() -> None:
+    prices = load_prices()
+    full = estimate_cost(prices, "gemini-3.7-flash", 1_000_000, 0)
+    half_cached = estimate_cost(prices, "gemini-3.7-flash", 1_000_000, 0, cached_tokens=500_000)
+    assert full == pytest.approx(0.75)
+    assert half_cached == pytest.approx(0.5 * 0.75 + 0.5 * 0.075)
+    assert estimate_cost(prices, "gemini-3.7-flash", 0, 1_000_000) == pytest.approx(3.75)
+    assert estimate_cost(PRICES, "m", 100, 0, cached_tokens=100) == estimate_cost(PRICES, "m", 100, 0)  # no cached rate
+
+
+def test_cached_tokens_read_from_usage_metadata_and_billed(make) -> None:
+    prices = {"default": {"input_per_1m_usd": 1.0, "output_per_1m_usd": 0.0, "cached_input_per_1m_usd": 0.1},
+              "models": {}}
+    client, _ = make(reply([{"text": "a"}], prompt=1_000_000, output=0, thoughts=0, cached=600_000))
+    client.prices = prices
+    response = ask(client)
+    assert response.usage["cached_tokens"] == 600_000 and response.usage["input_tokens"] == 1_000_000
+    assert receipts(client)[0]["cost_usd"] == pytest.approx(0.4 + 0.06)
+
+
+def test_thinking_level_goes_to_thinking_config(make) -> None:
+    client, sdk = make(reply([{"text": "a"}]), reply([{"text": "b"}]))
+    ask(client, "one", thinking_level="low")
+    ask(client, "two")
+    assert sdk.calls[0]["config"].thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert sdk.calls[1]["config"].thinking_config is None
+
+
+def test_thinking_level_changes_cache_key_only_when_set() -> None:
+    args = ("m", "s", ["x"], None, None, 0, 10)
+    assert cache_key(*args) == cache_key(*args, None)
+    assert cache_key(*args, "low") != cache_key(*args) != cache_key(*args, "high")
+
+
+def test_thinking_level_config() -> None:
+    assert Config().agent_thinking_level == "low" and Config.from_env({}).agent_thinking_level == "low"
+    assert Config.from_env({"AGENT_THINKING_LEVEL": "HIGH"}).agent_thinking_level == "high"
+    assert Config.from_env({"AGENT_THINKING_LEVEL": "default"}).agent_thinking_level is None
+    with pytest.raises(ValueError):
+        Config.from_env({"AGENT_THINKING_LEVEL": "extreme"})

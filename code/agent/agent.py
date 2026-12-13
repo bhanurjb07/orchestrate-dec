@@ -7,6 +7,7 @@ that stops the loop early falls back to the deterministic reference plan.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -24,7 +25,7 @@ from agent.gate import GateResult, Violation, check_plan
 from agent.llm import BudgetExceeded, CacheMiss, ProviderUnavailable
 from agent.metrics import PairMetrics, pair_metrics
 from agent.plan import COLUMNS, PLAN_JSON_SCHEMA, Plan, decision_metrics_from, money
-from agent.tools import CaseSession, tool_specs, to_jsonable
+from agent.tools import CaseSession, payload_size, tool_specs, to_jsonable
 
 PROMPT_FILE = CODE_DIR / "prompts" / "agent_system.md"
 MAX_TOOL_CALLS = 20
@@ -65,6 +66,22 @@ def load_prompt(path: Path = PROMPT_FILE) -> tuple[str, str]:
     if not match:
         raise ValueError(f"{path} must start with PROMPT_VERSION = \"...\"")
     return match.group(1), rest.strip()
+
+
+@lru_cache(maxsize=1)
+def static_prefix() -> tuple[str, str, tuple[dict, ...], str]:
+    """(prompt version, system instruction, tool specs, sha256 of both), built once per process.
+
+    The system instruction and tool declarations are the request prefix Gemini's implicit cache can
+    reuse, so they must be byte-identical for every case and turn: no case IDs, dates or timestamps
+    go in them (the case ID is in the first user message, after the prefix). The specs are frozen as
+    canonical JSON and parsed back so no caller can change their content or key order.
+    """
+    version, system = load_prompt()
+    frozen = json.dumps(tool_specs() + [SUBMIT_PLAN_SPEC], ensure_ascii=False, separators=(",", ":"))
+    specs = tuple(json.loads(frozen))
+    digest = hashlib.sha256((system + "\n" + frozen).encode("utf-8")).hexdigest()
+    return version, system, specs, digest
 
 
 @lru_cache(maxsize=1)
@@ -161,11 +178,12 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
     """Investigate one case with the LLM and return (plan, trace); never raises on LLM failure."""
     started = time.monotonic()
     session = CaseSession(dataset or default_dataset(), case_id)
-    version, system = load_prompt()
-    specs = tool_specs() + [SUBMIT_PLAN_SPEC]
+    version, system, frozen_specs, prefix_sha256 = static_prefix()
+    specs = list(frozen_specs)
     history: list = [types.Content(role="user", parts=[types.Part(text=(
         f"Case {case_id}. Investigate it with the tools, following the protocol, and finish with submit_plan."))])]
     trace: dict = {"case_id": case_id, "prompt_version": version, "model": config.agent_model,
+                   "thinking_level": config.agent_thinking_level, "prefix_sha256": prefix_sha256,
                    "turns": [], "tool_calls": [], "gate_results": [], "constraints": None,
                    "fallback": None, "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
                                                "cached_tokens": 0, "llm_calls": 0, "cached_calls": 0}}
@@ -176,7 +194,8 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
     while accepted is None and reason is None:
         try:
             response = client.generate(config.agent_model, system, history, tools=specs,
-                                       purpose=f"{case_id}:turn{len(trace['turns']) + 1}")
+                                       purpose=f"{case_id}:turn{len(trace['turns']) + 1}",
+                                       thinking_level=config.agent_thinking_level)
         except STOP_ERRORS as err:
             reason = f"{type(err).__name__}: {err}"
             break
@@ -251,7 +270,8 @@ def _record_submission(trace: dict, number: int, args: dict, result: dict) -> No
     trace["gate_results"].append({"submission": number, **result})
     trace["tool_calls"].append({"tool": "submit_plan", "arguments": args,
                                 "summary": "accepted" if result["accepted"] else
-                                f"rejected: {len(result['violations'])} violation(s)"})
+                                f"rejected: {len(result['violations'])} violation(s)",
+                                **payload_size(result)})
 
 
 def _record_usage(trace: dict, response: Any) -> None:
@@ -261,6 +281,8 @@ def _record_usage(trace: dict, response: Any) -> None:
         usage[key] += response.usage.get(key, 0)
     usage["cached_calls" if response.from_cache else "llm_calls"] += 1
     trace["turns"].append({"function_calls": [c["name"] for c in response.function_calls],
+                           **{key: response.usage.get(key, 0) for key in
+                              ("input_tokens", "cached_tokens", "output_tokens", "thinking_tokens")},
                            "text": response.text[:500], "from_cache": response.from_cache,
                            "attempts": response.attempts, "latency_s": round(response.latency_s, 3)})
 
