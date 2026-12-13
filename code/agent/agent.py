@@ -184,9 +184,14 @@ def opening_message(case_id: str) -> str:
     return f"Case {case_id}. Investigate it with the tools, following the protocol, and finish with submit_plan."
 
 
+TIME_BUDGET = "time_budget"
+
+
 def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
-             dataset: Dataset | None = None) -> tuple[Plan, dict]:
-    """Investigate one case with the LLM and return (plan, trace); never raises on LLM failure."""
+             dataset: Dataset | None = None, deadline: float | None = None) -> tuple[Plan, dict]:
+    """Investigate one case with the LLM and return (plan, trace); never raises on LLM failure.
+    deadline is a time.monotonic() value: no model turn starts after it, and the case falls back with
+    reason "time_budget"."""
     started = time.monotonic()
     session = CaseSession(dataset or default_dataset(), case_id)
     session.media_model = config.media_model  # read descriptions made by the configured media model
@@ -209,6 +214,9 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
     size_warning_at: int | None = None
 
     while accepted is None and reason is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            reason = TIME_BUDGET
+            break
         estimate = known_tokens + chars(conversation[known_mark:]) // 4
         if estimate > config.agent_max_prompt_tokens:
             if size_warning_at is None:

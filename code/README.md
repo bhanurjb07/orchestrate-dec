@@ -1,119 +1,167 @@
-# Campaign allocation agent: solution README
+# Campaign allocation agent
 
-Status: setup only. The agent and evaluator are not implemented yet.
-Data findings, confirmed formulas and open questions are in [`../docs/data_notes.md`](../docs/data_notes.md).
+For each marketing request, the agent splits the budget across ad variants and scopes. It reports
+the decision metrics, the comparisons and the creative recommendations, and cites only evidence
+dated by the request's `as_of` cutoff. An LLM investigates and writes the plan; deterministic Python
+computes every number and checks every plan.
 
-## Planned architecture
+## Setup
+
+From the repository root (Python 3.12):
 
 ```
-marketing_requests.csv ─► agent loop (LLM) ─► read-only tools ─► evidence bundle
-                                   │
-                                   ▼
-                     deterministic metrics (Python)
-                                   │
-                                   ▼
-                     gate: budget, eligibility, caps, secondary limit
-                                   │
-                                   ▼
-                        output.csv row + agent trace
+python -m venv .venv
+.venv\Scripts\activate                 # macOS/Linux: source .venv/bin/activate
+pip install -r code/requirements.txt   # pytest, anthropic, google-genai, imageio-ffmpeg (bundles ffmpeg)
+copy code\.env.example code\.env       # macOS/Linux: cp code/.env.example code/.env
 ```
 
-1. **LLM agent investigates.** For each request it reads the brief and the question, then calls
-   read-only tools: scopes for the case, deliveries, ads and creatives, outcome and secondary reports,
-   A/B tests, video segments, ad limits and peer ads. Every tool applies the `as_of` cutoff itself,
-   so the model never sees evidence from after the cutoff. The LLM's work is judgement: reading the
-   question's extra rules, interpreting creatives, and drafting the creative recommendations,
-   comparisons and rationale.
-2. **Deterministic Python computes the numbers.** Cost per outcome, net value, outcome counts,
-   secondary rates, statuses (confirmed/pending/…), `meets_limit`, test cost and feasibility. The LLM
-   does no arithmetic. It quotes the computed values.
-3. **A gate checks the decision.** Before a row is written, Python verifies that every allocation is
-   in an eligible scope, within the scope cap and the effective ad limit, funds only ads whose
-   secondary metric is confirmed and within the limit, and that allocations plus unallocated equal the
-   budget. A failed check is sent back to the agent or the allocation is clamped, and the trace
-   records it.
-4. **Evaluator.** `evaluation/main.py` replays the traces and grades evidence, reasoning and decision
-   for each case. It writes `evaluation/evaluation.md` and `evaluation/usage_report.md`.
+Then fill in the key in `code/.env`:
+- **Anthropic (default):** `LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY`, or sign in once with
+  `ant auth login`. Models default to `claude-haiku-5-5`.
+- **Gemini:** `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
+
+The dataset is read from `../dataset/` (the kickoff inputs, unchanged).
+
+## Reproduce output.csv
+
+From `code/`:
+
+```
+python main.py --run-dir runs/final --time-budget-minutes 120
+```
+
+This runs the 500 scored requests and writes `../output.csv`. It writes a trace per case to
+`runs/final/traces/<case_id>.json` and per-call usage receipts to `runs/final/usage.jsonl`.
+- Every row is checked against the output contract before the file is written. A row that fails is
+  replaced by an emergency plan: no allocation, the reason recorded.
+- **Time budget:** once it has passed, no new model turn starts. Each case the LLM has not finished
+  gets the deterministic reference plan, with the trace's `fallback` set to `time_budget`. The run
+  prints how many cases the LLM decided and how many fell back.
+- **Other options:**
+  - `--sample` runs the 37 sample requests into `runs/<id>/sample_predictions.csv`.
+  - `--cases a,b` runs a subset, written to the run dir rather than `../output.csv`.
+  - `--workers N` sets how many cases run in parallel.
+  - `--offline` replays the LLM response cache only and makes no network calls.
+
+## Evaluate a run
+
+```
+python evaluation/main.py --run-dir runs/final [--output ../output.csv] [--sample-run-dir runs/sample]
+```
+
+This writes `evaluation/evaluation.md` (one verdict per scored case) and
+`evaluation/usage_report.md` (model calls, tokens and cost of the run).
+
+## Optional: describe creatives first
+
+```
+python main.py --prepare-media [--sample] [--cases ...]
+```
+
+This describes every image and video of the selected cases and their peers once per file and model.
+- Results are cached in `cache/media/<ad_id>.json`.
+- Calls go through the same rate limit, budget and receipts as the agent (`media:<ad_id>`).
+- Without this step, `inspect_creative` returns `status: not_described` with the ad copy and CTA,
+  and the agent is told not to describe visuals it has not seen.
+
+## Architecture
+
+```
+dataset -> data.py (cutoff split) -> metrics.py -> allocate.py (reference plan) -> gate.py
+                                        ^                                            ^
+           LLM agent -- read-only tools +-- constraints from the question -- submit_plan +
+                                                                        |
+                                    rejected 3x / no plan / time -> flagged deterministic fallback
+```
+
+1. **Data** (`agent/data.py`): loads the SQLite tables read-only and splits every report into
+   visible (reported by `as_of`) and after-cutoff. Only the count of after-cutoff records is ever
+   shown.
+2. **Metrics** (`agent/metrics.py`): computes the primary metric (cost per outcome or net value) and
+   the secondary rate per (ad, eligible scope). Each comes with a status (confirmed, pending,
+   unavailable, partial window), `meets_limit` and the source report IDs.
+3. **Allocator** (`agent/allocate.py`): the reference allocation. It funds only confirmed pairs that
+   meet the limit, in eligible scopes, within scope caps and ad limits, in decision order, and
+   records a reason for every candidate.
+4. **Agent** (`agent/agent.py`, prompt `prompts/agent_system.md`, version agent-v3): Claude or Gemini
+   calls read-only tools (`agent/tools.py`):
+   - the case overview, delivery reports, comparisons, video segments, ads and peers;
+   - `inspect_creative`, for an image or video description and segment windows;
+   - two calculators, `simulate_allocation` and `estimate_test_cost`.
+
+   The agent turns the question's own rules (closed markets, per-ad values, fill order, extra caps,
+   test prices, result dates) into a quoted constraints object, then calls `submit_plan`. Code fills
+   in the decision metrics and the unallocated amount; the model does no arithmetic.
+5. **Gate** (`agent/gate.py`): rejects a plan that breaks the budget, eligibility, scope caps, ad
+   limits or the secondary limit, or that cites an ID no tool returned. The violations go back to the
+   model, which gets at most 3 submissions.
+6. **Fallback**: if the agent cannot finish, the case gets the reference plan, with the reason in
+   the trace and in the rationale. Reasons: rejected 3 times, the tool-call cap, no `submit_plan`,
+   the budget, the circuit breaker, a cache miss, the prompt size or the time budget.
+
+## How comparisons are used
+
+`get_comparisons` returns each completed A/B test with its arms and deliveries, the verbatim
+`changed_element` and `held_fixed`, and pooled primary and secondary metrics per arm.
+- **Analyzed comparisons:** the agent cites them by their real comparison and arm IDs. It credits a
+  creative element only when `held_fixed` shows the test isolated it. The validator and the evaluator
+  check the IDs.
+- **Proposed tests:** these list the arms, what varies, what stays fixed, and a decision rule that
+  covers both the primary metric and the secondary limit.
+- **Test cost:** when the question or an ad limit gives test prices, `estimate_test_cost` reports the
+  cost against the budget left after the rollout, and checks the deadline when one is given.
+
+## How the evaluator reviews decisions
+
+`evaluation/main.py` re-derives every check from the dataset instead of trusting the agent:
+- **Evidence:** which tools were called. It replays the trace's tool calls on a fresh read-only
+  session to confirm every cited ID was returned by a tool. No citation may be dated after `as_of`.
+- **Reasoning:** `decision_metrics` must equal `metrics.py`. Comparison and arm IDs must be real.
+  Proposed tests must be complete, with costs when prices are given.
+- **Decision:** the output validator and the gate's hard checks must pass. The plan is also compared
+  with the reference allocation.
+
+Verdicts: **FAIL** for any hard failure; **WARN** for fallback plans, departures from the reference
+and soft issues; **PASS** otherwise.
+
+## Nondeterminism, caching and cost
+
+- **Nondeterminism:** LLM replies are not deterministic (Anthropic's current API takes no
+  temperature). Every number, every hard check and every fallback plan is deterministic.
+- **Caching:** each model reply is cached in `cache/llm_calls.jsonl`, keyed by the full request.
+  `--offline` replays a run exactly as cached.
+- **Prompt caching:** the system prompt and tool list are byte-identical across cases, and the
+  Anthropic provider marks cache breakpoints, so later turns read the earlier prefix from the cache.
+- **Cost:** computed from `config/prices.json` (tiered by prompt size, cache reads and writes at
+  their own rates) and reported in `evaluation/usage_report.md`. `LLM_BUDGET_USD` caps spend; past
+  it, cases fall back.
+
+## Limitations
+
+- **Media descriptions:** they were not pre-computed for the submitted run (`--prepare-media` was
+  not run). In that run, creative recommendations rest on the ad copy, the CTA, the video segment
+  rows and the comparisons, not on what the images or videos show.
+- **Time budget:** cases the LLM did not finish within it use the flagged deterministic fallback.
+  Their allocation is the reference allocation, but they have no LLM-written comparisons or
+  creative recommendations. They are marked WARN in `evaluation/evaluation.md`.
+- **Agent judgement:** the agent reads question rules from free text. A misread rule is caught only
+  when it breaks a hard check; otherwise it shows up as a departure from the reference allocation,
+  which the evaluator flags.
+- **Prices:** model prices are as recorded in `config/prices.json` on the date shown there.
 
 ## Layout
 
 | path | purpose |
 | --- | --- |
-| `agent/` | agent loop, tools, metrics and gate (to be written) |
-| `evaluation/` | evaluator and its reports |
-| `scripts/explore.py` | read-only dataset explorer (standard library only) |
-| `tests/` | pytest tests for metrics and gate, checked against `sample_output.csv` |
-| `main.py` | entry point that will write `../output.csv` |
+| `main.py` | entry point: runs cases, writes `../output.csv`, `--prepare-media` |
+| `agent/` | data, metrics, allocator, gate, tools, agent loop, providers, media, validator, writer |
+| `prompts/` | the agent system prompt and the media-description prompt (each versioned) |
+| `config/prices.json` | model prices used for cost estimates |
+| `evaluation/` | evaluator and its two reports |
+| `scripts/` | `llm_smoke.py`, `token_report.py`, `survey_media.py`, `compare_samples.py`, `package.py` |
+| `tests/` | pytest suite (fake providers only, no network) |
+| `traces/` | scored agent traces of the submitted run (present in `code.zip`) |
 
-## Setup
-
-```
-python -m venv .venv
-.venv\Scripts\activate        # Windows; use `source .venv/bin/activate` on macOS/Linux
-pip install -r code/requirements.txt
-python code/scripts/explore.py --joins
-```
-
-## LLM runtime (Anthropic by default, Gemini as a second provider)
-
-Settings come from environment variables or `code/.env` (copy `code/.env.example`; never commit a key).
-`LLM_PROVIDER` picks `anthropic` (default; `ANTHROPIC_API_KEY` or an `ant auth login` profile, models
-default to `claude-haiku-5-5`) or `gemini` (`GEMINI_API_KEY`, `GEMINI_AGENT_MODEL` / `GEMINI_MEDIA_MODEL`).
-
-- `agent/messages.py`: the provider-neutral conversation (user text, opaque assistant turns replayed
-  unchanged, tool results with call IDs).
-- `agent/llm.py`: the shared transport.
-  - Response cache in `code/cache/llm_calls.jsonl`; `LLM_OFFLINE=1` replays it with no network.
-  - Per-model rate limit and retries with backoff that honour the provider's retry hint.
-  - A USD budget (`LLM_BUDGET_USD`).
-  - A circuit breaker: after repeated failures it waits `LLM_CIRCUIT_COOLDOWN_S`, then lets one
-    trial call through.
-  - Usage receipts in `code/runs/<run_id>/usage.jsonl`.
-- `agent/providers/anthropic_provider.py`: the Messages API.
-  - Prompt-cache breakpoints on the tools, the system prompt and the latest turn.
-  - Thinking is off unless `AGENT_THINKING_BUDGET` > 0 (adaptive on `claude-haiku-5-5`).
-  - Structured output through `output_config`.
-- `agent/providers/gemini.py`: `AGENT_THINKING_LEVEL` sets Gemini's thinking level.
-
-Prices come only from `code/config/prices.json`. Claude prices are tiered by prompt size, and cache
-reads and writes are billed at their own rates. `AGENT_MAX_PROMPT_TOKENS` (default 90000) makes the
-agent ask for submit_plan, then fall back, if a case's prompt keeps growing past it.
-
-- Manual live check: `python code/scripts/llm_smoke.py`.
-- Token use of a run: `python code/scripts/token_report.py code/runs/<run_id>` (notes in `docs/token_notes.md`).
-
-## Creative inspection (images and videos)
-
-- `agent/frames.py` extracts video frames with the ffmpeg binary bundled in `imageio-ffmpeg`, so
-  nothing is installed system-wide. It takes one frame per second up to 20 s, otherwise one every
-  2 s, plus every segment-window boundary, at most 24 frames, long side at most 768 px.
-- `agent/media.py` has `describe_creative`.
-  - It sends the image or the labelled frames to `MEDIA_MODEL` with `prompts/media_describe.md`.
-  - The reply must match a schema; one retry is allowed.
-  - Results are cached in `code/cache/media/<ad_id>.json`, keyed by file sha256, model and prompt
-    version, so ads that share a file share one description.
-  - Ad copy and CTA always come from `ads.sqlite`.
-- To describe creatives before a run: `python main.py --prepare-media [--sample] [--cases ...]`. It
-  goes through the same rate limit, budget and receipts as the agent (`media:<ad_id>`). With
-  `--offline` it only reads the cache.
-- The agent tool `inspect_creative(ad_id)` returns the cached description, or
-  `status: not_described` with the copy and CTA. It also returns the ad's video segment rows with
-  `MM:SS–MM:SS` windows.
-- Survey of the media and of how the samples cite creatives: `python code/scripts/survey_media.py`
-  (notes in `docs/media_notes.md`).
-
-## Running the agent
-
-From `code/`:
-
-```
-python main.py --sample --run-dir runs/dev              # 37 sample cases -> runs/dev/sample_predictions.csv
-python scripts/compare_samples.py runs/dev/sample_predictions.csv
-python main.py                                          # scored cases -> ../output.csv
-```
-
-`--cases a,b` runs a subset, `--workers N` sets parallel cases, `--offline` replays the LLM cache only.
-The system prompt is `prompts/agent_system.md` (versioned by its first line). Each case writes a trace
-to `runs/<run_id>/traces/<case_id>.json`. When the agent cannot finish (3 rejected submissions, 20 tool
-calls, no submit_plan, budget, circuit breaker or cache miss) the case gets the deterministic reference
-plan and the trace records why.
+Package the submission: `python scripts/package.py --run-dir runs/final` builds `../code.zip` and
+refuses to build if a staged file contains an API key.

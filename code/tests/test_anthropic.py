@@ -20,7 +20,7 @@ from agent.providers import make_client  # noqa: E402
 from agent.providers.anthropic_provider import AnthropicClient, json_schema, thinking_param  # noqa: E402
 from agent.tools import tool_specs  # noqa: E402
 
-SECRET = "sk-ant-TEST-SECRET-0123456789"
+SECRET = "fake-anthropic-test-key-0123456789"
 MODEL = "claude-haiku-5-5"
 REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
 THINKING = {"type": "thinking", "thinking": "", "signature": "EqQBCkgIARABGAIiQ-opaque-signature=="}

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
@@ -39,6 +40,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-dir", help="run directory (default runs/<UTC timestamp>, relative to code/)")
     parser.add_argument("--workers", type=int, help="parallel cases (default LLM_WORKERS)")
     parser.add_argument("--offline", action="store_true", help="replay the LLM cache only; no network")
+    parser.add_argument("--time-budget-minutes", type=float,
+                        help="after this many minutes no new model turn starts; unfinished cases get the "
+                             "deterministic fallback plan (reason time_budget)")
     parser.add_argument("--prepare-media", action="store_true",
                         help="describe every creative of the selected cases and their peers, then exit")
     return parser.parse_args(argv)
@@ -73,12 +77,13 @@ def recover(dataset, case_id: str, err: BaseException) -> tuple[Plan, dict]:
 
 
 def run_all(case_ids: list[str], client, config: Config, run_dir: Path, workers: int,
-            dataset=None) -> dict[str, tuple]:
-    """Run cases in parallel; an unexpected crash becomes a fallback (or emergency) plan for that case."""
+            dataset=None, deadline: float | None = None) -> dict[str, tuple]:
+    """Run cases in parallel; an unexpected crash becomes a fallback (or emergency) plan for that case.
+    Past the deadline (time.monotonic()), cases still waiting or mid-run fall back with time_budget."""
     dataset = dataset or default_dataset()
     results: dict[str, tuple] = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {pool.submit(run_case, c, client, config, run_dir, dataset): c for c in case_ids}
+        futures = {pool.submit(run_case, c, client, config, run_dir, dataset, deadline): c for c in case_ids}
         for future in as_completed(futures):
             case_id = futures[future]
             try:
@@ -132,6 +137,23 @@ def prepare_media(case_ids: list[str], client, config: Config, run_dir: Path, wo
     return {"ads": len(report), "files": len(groups), "counts": dict(counts)}
 
 
+def repair_invalid(results: dict[str, tuple], errors: dict[str, list[str]], dataset=None) -> None:
+    """Replace each plan that fails the output contract with the emergency plan (no allocation, reason
+    recorded), so the run can still write every row."""
+    dataset = dataset or default_dataset()
+    for case_id, problems in errors.items():
+        reason = "invalid row: " + "; ".join(problems[:3])
+        plan, trace = results[case_id]
+        trace = {**trace, "fallback": reason, "emergency": True}
+        results[case_id] = (emergency_plan(dataset, case_id, reason), trace)
+
+
+def decided_counts(results: dict[str, tuple]) -> Counter:
+    """How each case was decided: llm, or fallback:<reason kind>."""
+    return Counter("llm" if not t.get("fallback") else "fallback:" + str(t["fallback"]).split(":")[0]
+                   for _, t in results.values())
+
+
 def row_errors(plans: list[Plan]) -> dict[str, list[str]]:
     """Output-contract errors per case, from agent/validate.py."""
     dataset = default_dataset()
@@ -152,8 +174,11 @@ def summary(results: dict[str, tuple], run_dir: Path) -> str:
                      if g.get("submission") != "fallback" and not g.get("accepted"))
     agree = sum(1 for t in traces if t.get("agreement_with_reference"))
     usage = usage_summary(run_dir)["total"]
+    decided = decided_counts(results)
+    llm = decided.pop("llm", 0)
     return "\n".join([
         f"cases: {len(traces)}",
+        f"decided by the LLM: {llm}; fallback: {sum(decided.values())} {dict(decided) if decided else ''}".rstrip(),
         f"fallbacks: {sum(fallbacks.values())} {dict(fallbacks) if fallbacks else ''}".rstrip(),
         f"gate rejections: {rejections}",
         f"agreement with reference allocation: {agree}/{len(traces)}",
@@ -188,15 +213,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"running {len(case_ids)} case(s) with {config.provider}/{config.agent_model}; run dir {run_dir}",
           flush=True)
 
-    results = run_all(case_ids, client, config, run_dir, args.workers or config.workers)
-    plans = [results[c][0] for c in case_ids]
-    errors = row_errors(plans)
+    deadline = time.monotonic() + args.time_budget_minutes * 60 if args.time_budget_minutes is not None else None
+    results = run_all(case_ids, client, config, run_dir, args.workers or config.workers, deadline=deadline)
+    errors = row_errors([results[c][0] for c in case_ids])
     if errors:
         for case_id, problems in errors.items():
             for problem in problems:
-                print(f"INVALID {case_id}: {problem}")
-        print("nothing written: fix the errors above")
-        return 1
+                print(f"INVALID {case_id}: {problem} (replaced by the emergency plan)")
+        repair_invalid(results, errors)
+        errors = row_errors([results[c][0] for c in case_ids])
+        if errors:
+            print("nothing written: rows still invalid after the emergency plan")
+            return 1
+    plans = [results[c][0] for c in case_ids]
     target = run_dir / "sample_predictions.csv" if args.sample else OUTPUT
     partial = args.sample or bool(args.cases)
     if not args.sample and args.cases:
