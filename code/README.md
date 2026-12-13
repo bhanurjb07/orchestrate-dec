@@ -54,16 +54,33 @@ pip install -r code/requirements.txt
 python code/scripts/explore.py --joins
 ```
 
-## LLM runtime (Gemini)
+## LLM runtime (Anthropic by default, Gemini as a second provider)
 
 Settings come from environment variables or `code/.env` (copy `code/.env.example`; never commit a key).
-`agent/llm.py` is the transport: response cache (`code/cache/llm_calls.jsonl`, `LLM_OFFLINE=1` replays
-it with no network), per-model rate limit, retries on 429/500/503/timeouts, a USD budget with a
-circuit breaker, and usage receipts in `code/runs/<run_id>/usage.jsonl`. Prices come only from
-`code/config/prices.json` (gemini-3.7-flash verified 2026-12-13; cached input tokens are billed at the
-cached rate; gemini-3.5-flash-lite is still a placeholder). `AGENT_THINKING_LEVEL` (default `low`) sets
-the agent model's thinking level. Manual live check: `python code/scripts/llm_smoke.py`.
-Token use of a run: `python code/scripts/token_report.py code/runs/<run_id>` (notes in `docs/token_notes.md`).
+`LLM_PROVIDER` picks `anthropic` (default; `ANTHROPIC_API_KEY` or an `ant auth login` profile, models
+default to `claude-haiku-5-5`) or `gemini` (`GEMINI_API_KEY`, `GEMINI_AGENT_MODEL` / `GEMINI_MEDIA_MODEL`).
+
+- `agent/messages.py`: the provider-neutral conversation (user text, opaque assistant turns replayed
+  unchanged, tool results with call IDs).
+- `agent/llm.py`: the shared transport.
+  - Response cache in `code/cache/llm_calls.jsonl`; `LLM_OFFLINE=1` replays it with no network.
+  - Per-model rate limit and retries with backoff that honour the provider's retry hint.
+  - A USD budget (`LLM_BUDGET_USD`).
+  - A circuit breaker: after repeated failures it waits `LLM_CIRCUIT_COOLDOWN_S`, then lets one
+    trial call through.
+  - Usage receipts in `code/runs/<run_id>/usage.jsonl`.
+- `agent/providers/anthropic_provider.py`: the Messages API.
+  - Prompt-cache breakpoints on the tools, the system prompt and the latest turn.
+  - Thinking is off unless `AGENT_THINKING_BUDGET` > 0 (adaptive on `claude-haiku-5-5`).
+  - Structured output through `output_config`.
+- `agent/providers/gemini.py`: `AGENT_THINKING_LEVEL` sets Gemini's thinking level.
+
+Prices come only from `code/config/prices.json`. Claude prices are tiered by prompt size, and cache
+reads and writes are billed at their own rates. `AGENT_MAX_PROMPT_TOKENS` (default 90000) makes the
+agent ask for submit_plan, then fall back, if a case's prompt keeps growing past it.
+
+- Manual live check: `python code/scripts/llm_smoke.py`.
+- Token use of a run: `python code/scripts/token_report.py code/runs/<run_id>` (notes in `docs/token_notes.md`).
 
 ## Running the agent
 

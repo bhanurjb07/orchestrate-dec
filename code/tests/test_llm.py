@@ -11,9 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from google.genai import errors, types  # noqa: E402
 
 from agent.config import Config, parse_env_file  # noqa: E402
-from agent.llm import (BudgetExceeded, CacheMiss, GeminiClient, ProviderUnavailable,  # noqa: E402
-                       ResponseCache, cache_key, estimate_cost, function_declarations, load_prices,
-                       usage_summary)
+from agent.llm import (BudgetExceeded, CacheMiss, ProviderUnavailable,  # noqa: E402
+                       ResponseCache, cache_key, estimate_cost, load_prices, usage_summary)
+from agent.providers.gemini import GeminiClient, function_declarations  # noqa: E402
 from agent.tools import tool_specs  # noqa: E402
 
 SECRET = "AIza-TEST-SECRET-KEY-0123456789"
@@ -249,8 +249,10 @@ def test_api_key_never_written(make, tmp_path) -> None:
 def test_config_from_env_and_env_file() -> None:
     parsed = parse_env_file("# comment\nGEMINI_API_KEY='k'\nexport LLM_RPM=3\nbad line\nLLM_OFFLINE=1\n")
     assert parsed == {"GEMINI_API_KEY": "k", "LLM_RPM": "3", "LLM_OFFLINE": "1"}
-    config = Config.from_env(parsed)
+    config = Config.from_env({**parsed, "LLM_PROVIDER": "gemini"})
     assert (config.api_key, config.rpm, config.offline, config.agent_model) == ("k", 3, True, "gemini-3.7-flash")
+    assert config.media_model == "gemini-3.5-flash-lite" and config.provider == "gemini"
+    assert Config.from_env(parsed).agent_model == "claude-haiku-5-5"  # anthropic is the default provider
     defaults = Config.from_env({})
     assert defaults.api_key is None and defaults.budget_usd == 5 and defaults.cache_path.name == "llm_calls.jsonl"
 
@@ -322,3 +324,41 @@ def test_thinking_level_config() -> None:
     assert Config.from_env({"AGENT_THINKING_LEVEL": "default"}).agent_thinking_level is None
     with pytest.raises(ValueError):
         Config.from_env({"AGENT_THINKING_LEVEL": "extreme"})
+
+
+# ---------- circuit breaker: cool-down and half-open trial ----------
+
+def test_circuit_half_open_after_cool_down(tmp_path) -> None:
+    now = [0.0]
+    config = Config(api_key=SECRET, rpm=0, max_retries=0, circuit_cooldown_s=60,
+                    cache_path=tmp_path / "cache.jsonl")
+    sdk = FakeSDK(*[api_error(500)] * 3, api_error(500), reply([{"text": "ok"}]), reply([{"text": "ok2"}]))
+    client = GeminiClient(config, prices=PRICES, sdk_client=sdk, run_id="t", runs_dir=tmp_path / "runs",
+                          sleep=lambda s: None, clock=lambda: now[0], rng=lambda: 0.5)
+    for i in range(3):
+        with pytest.raises(errors.ServerError):
+            ask(client, f"q{i}")
+    now[0] = 59.0
+    with pytest.raises(ProviderUnavailable):  # still cooling down: no call made
+        ask(client, "early")
+    assert len(sdk.calls) == 3
+    now[0] = 61.0
+    with pytest.raises(errors.ServerError):  # the one trial call fails ...
+        ask(client, "trial-1")
+    with pytest.raises(ProviderUnavailable):  # ... so the circuit opens again for a new cool-down
+        ask(client, "after-failed-trial")
+    assert len(sdk.calls) == 4
+    now[0] = 122.0
+    assert ask(client, "trial-2").text == "ok"  # a successful trial closes the circuit
+    assert client.ledger.consecutive_failures == 0 and client.ledger.trial_in_flight is False
+    assert ask(client, "normal").text == "ok2"
+
+
+def test_only_one_trial_call_while_half_open(tmp_path) -> None:
+    now = [100.0]
+    client = GeminiClient(Config(api_key=SECRET, rpm=0, cache_path=tmp_path / "c.jsonl"), prices=PRICES,
+                          sdk_client=FakeSDK(), run_id="t", runs_dir=tmp_path / "runs", clock=lambda: now[0])
+    client.ledger.consecutive_failures, client.ledger.opened_at = 3, 0.0
+    assert client._reserve(0.0) is True  # first caller after the cool-down is the trial
+    with pytest.raises(ProviderUnavailable):
+        client._reserve(0.0)  # a second caller waits while the trial runs

@@ -1,6 +1,11 @@
 {
-  "_comment": "Units: USD per 1M tokens. Thinking tokens are billed as output tokens. Cached input tokens (usage_metadata.cached_content_token_count, a subset of prompt_token_count) are billed at cached_input_per_1m_usd; the rest of the prompt at input_per_1m_usd.",
-  "default": {"input_per_1m_usd": 1.0, "output_per_1m_usd": 5.0, "cached_input_per_1m_usd": 1.0, "verified": false},
+  "_comment": "Units: USD per 1M tokens. Thinking/reasoning tokens are billed as output. input_tokens in usage is the whole prompt; cached_input_per_1m_usd prices cache reads and cache_write_per_1m_usd prices cache writes (5-minute TTL); the rest of the prompt is billed at input_per_1m_usd. A model with 'tiers' is priced by the first tier whose max_prompt_tokens covers the request's whole prompt (null = no upper bound).",
+  "default": {
+    "input_per_1m_usd": 1.0,
+    "output_per_1m_usd": 5.0,
+    "cached_input_per_1m_usd": 1.0,
+    "verified": false
+  },
   "models": {
     "gemini-3.7-flash": {
       "input_per_1m_usd": 0.75,
@@ -16,6 +21,40 @@
       "verified": false,
       "source": "PLACEHOLDER: not yet verified on Google's pricing page",
       "checked_on": null
+    },
+    "claude-haiku-5-5": {
+      "verified": true,
+      "source": "Anthropic pricing page",
+      "checked_on": "2026-12-13",
+      "input_per_1m_usd": 0.1,
+      "output_per_1m_usd": 0.5,
+      "cached_input_per_1m_usd": 0.01,
+      "cache_write_per_1m_usd": 0.125,
+      "tiers": [
+        {
+          "max_prompt_tokens": 100000,
+          "input_per_1m_usd": 0.1,
+          "output_per_1m_usd": 0.5,
+          "cached_input_per_1m_usd": 0.01,
+          "cache_write_per_1m_usd": 0.125
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_per_1m_usd": 0.5,
+          "output_per_1m_usd": 2.5,
+          "cached_input_per_1m_usd": 0.05,
+          "cache_write_per_1m_usd": 0.625
+        }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "verified": true,
+      "source": "Anthropic pricing page",
+      "checked_on": "2026-12-13",
+      "input_per_1m_usd": 2.0,
+      "output_per_1m_usd": 10.0,
+      "cached_input_per_1m_usd": 0.2,
+      "cache_write_per_1m_usd": 2.5
     }
   }
 }

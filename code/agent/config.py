@@ -46,40 +46,70 @@ def _thinking_level(value: str | None) -> str | None:
     return level
 
 
+PROVIDERS = ("anthropic", "gemini")
+DEFAULT_MODELS = {"anthropic": ("claude-haiku-5-5", "claude-haiku-5-5"),
+                  "gemini": ("gemini-3.7-flash", "gemini-3.5-flash-lite")}
+
+
 @dataclass(frozen=True)
 class Config:
-    """LLM runtime settings. The API key is excluded from repr so it never reaches logs."""
+    """LLM runtime settings. API keys are excluded from repr so they never reach logs.
+
+    provider picks the LLM provider (LLM_PROVIDER). api_key is the Gemini key (GEMINI_API_KEY);
+    anthropic_api_key is ANTHROPIC_API_KEY. agent_thinking_level is Gemini's thinking level;
+    agent_thinking_budget is Anthropic's extended-thinking budget (0 = off).
+    """
     api_key: str | None = field(default=None, repr=False)
-    agent_model: str = "gemini-3.7-flash"
-    media_model: str = "gemini-3.5-flash-lite"
+    anthropic_api_key: str | None = field(default=None, repr=False)
+    provider: str = "anthropic"
+    agent_model: str = DEFAULT_MODELS["anthropic"][0]
+    media_model: str = DEFAULT_MODELS["anthropic"][1]
     rpm: int = 10
     max_retries: int = 4
     timeout_s: float = 120.0
     budget_usd: float = 5.0
     workers: int = 4
-    agent_thinking_level: str | None = "low"  # minimal / low / medium / high; "" or "default" = model default
+    agent_thinking_level: str | None = "low"  # Gemini: minimal / low / medium / high; "default" = model default
+    agent_thinking_budget: int = 0            # Anthropic: extended-thinking tokens; 0 = off
+    agent_max_prompt_tokens: int = 90_000     # prompt-size guard per agent turn
+    circuit_cooldown_s: float = 60.0          # open-circuit cool-down before one trial call
     cache_path: Path = CODE_DIR / "cache" / "llm_calls.jsonl"
     offline: bool = False
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None, env_file: Path | None = ENV_FILE) -> "Config":
-        """Build from environment variables (loading env_file first when reading os.environ)."""
+        """Build from environment variables (loading env_file first when reading os.environ).
+
+        AGENT_MODEL / MEDIA_MODEL override the provider's defaults; for Gemini the defaults come from
+        GEMINI_AGENT_MODEL / GEMINI_MEDIA_MODEL when set."""
         if env is None:
             if env_file is not None:
                 load_env_file(env_file)
             env = dict(os.environ)
         get = lambda name, default: env.get(name) or default  # noqa: E731
+        provider = get("LLM_PROVIDER", cls.provider).strip().lower()
+        if provider not in PROVIDERS:
+            raise ValueError(f"LLM_PROVIDER must be one of {PROVIDERS}, not {provider!r}")
+        agent_default, media_default = DEFAULT_MODELS[provider]
+        if provider == "gemini":
+            agent_default = get("GEMINI_AGENT_MODEL", agent_default)
+            media_default = get("GEMINI_MEDIA_MODEL", media_default)
         cache = Path(get("LLM_CACHE", "cache/llm_calls.jsonl"))
         return cls(
             api_key=env.get("GEMINI_API_KEY") or None,
-            agent_model=get("AGENT_MODEL", cls.agent_model),
-            media_model=get("MEDIA_MODEL", cls.media_model),
+            anthropic_api_key=env.get("ANTHROPIC_API_KEY") or None,
+            provider=provider,
+            agent_model=get("AGENT_MODEL", agent_default),
+            media_model=get("MEDIA_MODEL", media_default),
             rpm=int(get("LLM_RPM", cls.rpm)),
             max_retries=int(get("LLM_MAX_RETRIES", cls.max_retries)),
             timeout_s=float(get("LLM_TIMEOUT_S", cls.timeout_s)),
             budget_usd=float(get("LLM_BUDGET_USD", cls.budget_usd)),
             workers=int(get("LLM_WORKERS", cls.workers)),
             agent_thinking_level=_thinking_level(get("AGENT_THINKING_LEVEL", cls.agent_thinking_level)),
+            agent_thinking_budget=int(get("AGENT_THINKING_BUDGET", cls.agent_thinking_budget)),
+            agent_max_prompt_tokens=int(get("AGENT_MAX_PROMPT_TOKENS", cls.agent_max_prompt_tokens)),
+            circuit_cooldown_s=float(get("LLM_CIRCUIT_COOLDOWN_S", cls.circuit_cooldown_s)),
             cache_path=cache if cache.is_absolute() else CODE_DIR / cache,
             offline=get("LLM_OFFLINE", "0").strip().lower() in ("1", "true", "yes"),
         )

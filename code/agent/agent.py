@@ -1,4 +1,7 @@
-"""The agent loop: Gemini investigates one case with the read-only tools and submits a plan.
+"""The agent loop: an LLM investigates one case with the read-only tools and submits a plan.
+
+Provider-neutral: the conversation uses agent/messages.py and the client is any agent/llm.py
+LLMClient (Anthropic or Gemini); no provider SDK is imported here.
 
 Code owns the numbers: decision metrics come from metrics.py and unallocated budget is computed.
 A plan is accepted only when the gate passes and every cited ID was returned by a tool. Anything
@@ -15,14 +18,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from google.genai import types
-
 from agent.allocate import allocate
 from agent.config import CODE_DIR, Config
 from agent.constraints import CONSTRAINTS_JSON_SCHEMA, Constraints
 from agent.data import Dataset
 from agent.gate import GateResult, Violation, check_plan
 from agent.llm import BudgetExceeded, CacheMiss, ProviderUnavailable
+from agent.messages import ToolResult, ToolResults, UserText, chars
 from agent.metrics import PairMetrics, pair_metrics
 from agent.plan import COLUMNS, PLAN_JSON_SCHEMA, Plan, decision_metrics_from, money
 from agent.tools import CaseSession, payload_size, tool_specs, to_jsonable
@@ -30,7 +32,11 @@ from agent.tools import CaseSession, payload_size, tool_specs, to_jsonable
 PROMPT_FILE = CODE_DIR / "prompts" / "agent_system.md"
 MAX_TOOL_CALLS = 20
 MAX_SUBMISSIONS = 3
+MAX_TEXT_REMINDERS = 1
 STOP_ERRORS = (BudgetExceeded, ProviderUnavailable, CacheMiss)
+TEXT_REMINDER = "Call submit_plan now with your plan."
+SIZE_REMINDER = ("This conversation is close to its size limit. Do not call more investigation tools. "
+                 "Call submit_plan now with your plan.")
 
 _PLAN = PLAN_JSON_SCHEMA["properties"]
 SUBMIT_PLAN_SPEC: dict = {
@@ -173,6 +179,11 @@ def _fallback_rationale(session: CaseSession, allocations: list[dict], unallocat
 
 # ---------- the loop ----------
 
+def opening_message(case_id: str) -> str:
+    """The first user message; the only per-case text, placed after the cached prefix."""
+    return f"Case {case_id}. Investigate it with the tools, following the protocol, and finish with submit_plan."
+
+
 def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
              dataset: Dataset | None = None) -> tuple[Plan, dict]:
     """Investigate one case with the LLM and return (plan, trace); never raises on LLM failure."""
@@ -180,22 +191,39 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
     session = CaseSession(dataset or default_dataset(), case_id)
     version, system, frozen_specs, prefix_sha256 = static_prefix()
     specs = list(frozen_specs)
-    history: list = [types.Content(role="user", parts=[types.Part(text=(
-        f"Case {case_id}. Investigate it with the tools, following the protocol, and finish with submit_plan."))])]
-    trace: dict = {"case_id": case_id, "prompt_version": version, "model": config.agent_model,
-                   "thinking_level": config.agent_thinking_level, "prefix_sha256": prefix_sha256,
-                   "turns": [], "tool_calls": [], "gate_results": [], "constraints": None,
-                   "fallback": None, "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
-                                               "cached_tokens": 0, "llm_calls": 0, "cached_calls": 0}}
-    last_constraints, tool_calls, submissions = Constraints(), 0, 0
+    conversation: list = [UserText(opening_message(case_id))]
+    trace: dict = {"case_id": case_id, "prompt_version": version, "provider": getattr(client, "name", None),
+                   "model": config.agent_model, "thinking_level": config.agent_thinking_level,
+                   "thinking_budget": config.agent_thinking_budget, "prefix_sha256": prefix_sha256,
+                   "turns": [], "tool_calls": [], "gate_results": [], "constraints": None, "fallback": None,
+                   "reminders": [], "max_prompt_tokens": 0,
+                   "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cached_tokens": 0,
+                             "cache_write_tokens": 0, "llm_calls": 0, "cached_calls": 0}}
+    last_constraints, tool_calls, submissions, text_answers = Constraints(), 0, 0, 0
     accepted: tuple[Plan, Constraints, GateResult] | None = None
     reason: str | None = None
+    # prompt-size guard: the last real prompt size plus what was appended since (chars / 4)
+    known_tokens = (len(system) + chars(conversation) + len(json.dumps(specs, separators=(",", ":")))) // 4
+    known_mark = len(conversation)
+    size_warning_at: int | None = None
 
     while accepted is None and reason is None:
+        estimate = known_tokens + chars(conversation[known_mark:]) // 4
+        if estimate > config.agent_max_prompt_tokens:
+            if size_warning_at is None:
+                conversation.append(UserText(SIZE_REMINDER))
+                estimate += len(SIZE_REMINDER) // 4
+                size_warning_at = estimate
+                trace["reminders"].append({"kind": "prompt_size", "estimated_prompt_tokens": estimate})
+            elif estimate > size_warning_at:
+                reason = (f"prompt size limit: ~{estimate} estimated tokens > AGENT_MAX_PROMPT_TOKENS "
+                          f"{config.agent_max_prompt_tokens} after a submit-now reminder")
+                break
         try:
-            response = client.generate(config.agent_model, system, history, tools=specs,
+            response = client.generate(config.agent_model, system, conversation, tools=specs,
                                        purpose=f"{case_id}:turn{len(trace['turns']) + 1}",
-                                       thinking_level=config.agent_thinking_level)
+                                       thinking_level=config.agent_thinking_level,
+                                       thinking_budget=config.agent_thinking_budget)
         except STOP_ERRORS as err:
             reason = f"{type(err).__name__}: {err}"
             break
@@ -203,11 +231,19 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
             reason = f"provider_error: {type(err).__name__}: {err}"
             break
         _record_usage(trace, response)
-        history.append(response.content)  # replayed as received, thought signatures included
+        conversation.append(response.turn)  # replayed as received (thought signatures, thinking blocks)
+        known_tokens = sum(response.usage.get(k, 0) for k in ("input_tokens", "output_tokens", "thinking_tokens")) \
+            or estimate + chars(conversation[-1:]) // 4
+        known_mark = len(conversation)
         if not response.function_calls:
-            reason = "final text answer without submit_plan"
-            break
-        replies = []
+            text_answers += 1
+            if text_answers > MAX_TEXT_REMINDERS:
+                reason = "final text answer without submit_plan (after a reminder)"
+                break
+            conversation.append(UserText(TEXT_REMINDER))
+            trace["reminders"].append({"kind": "text_without_tool_call", "turn": len(trace["turns"])})
+            continue
+        results: list[ToolResult] = []
         for call in response.function_calls:
             name, args = call["name"], call.get("args") or {}
             if name == "submit_plan":
@@ -228,10 +264,10 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
                     break
                 result = session.call(name, args)
                 trace["tool_calls"].append(session.calls[-1])
-            replies.append(types.Part(function_response=types.FunctionResponse(
-                name=name, id=call.get("id"), response=result)))
+            results.append(ToolResult(call.get("id"), name, result))
         else:
-            history.append(types.Content(role="user", parts=replies))
+            # every function call of the turn is answered, in order, in one message
+            conversation.append(ToolResults(tuple(results)))
 
     if accepted is not None:
         plan, constraints, gate = accepted
@@ -244,6 +280,23 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
                  submissions=submissions, latency_s=round(time.monotonic() - started, 3))
     _write_trace(run_dir, case_id, trace)
     return plan, trace
+
+
+def emergency_plan(dataset: Dataset, case_id: str, reason: str) -> Plan:
+    """A valid plan with no allocations, for when even the fallback crashed: the whole budget stays
+    unallocated, decision metrics come from metrics.py when they can be computed, and the reason is
+    in the rationale."""
+    request = dataset.requests[case_id]
+    try:
+        metrics = decision_metrics_from(pair_metrics(dataset.case_evidence(case_id)))
+    except Exception:
+        metrics = []
+    return Plan(case_id=case_id, allocations=[], unallocated_budget_usd=money(request.budget_usd),
+                decision_metrics=metrics,
+                evidence_refs=[{"source_id": case_id, "detail": "request: budget, objective and secondary limit"}],
+                rationale=(f"Emergency plan ({reason}): no allocation is made because the agent and the "
+                           f"deterministic fallback both failed; all ${money(request.budget_usd)} stays unallocated "
+                           f"until the case can be rerun."))
 
 
 def _submit(session: CaseSession, args: dict, trace: dict,
@@ -277,12 +330,13 @@ def _record_submission(trace: dict, number: int, args: dict, result: dict) -> No
 def _record_usage(trace: dict, response: Any) -> None:
     """Add one model turn's tokens to the trace."""
     usage = trace["usage"]
-    for key in ("input_tokens", "output_tokens", "thinking_tokens", "cached_tokens"):
+    keys = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "thinking_tokens")
+    for key in keys:
         usage[key] += response.usage.get(key, 0)
     usage["cached_calls" if response.from_cache else "llm_calls"] += 1
+    trace["max_prompt_tokens"] = max(trace["max_prompt_tokens"], response.usage.get("input_tokens", 0))
     trace["turns"].append({"function_calls": [c["name"] for c in response.function_calls],
-                           **{key: response.usage.get(key, 0) for key in
-                              ("input_tokens", "cached_tokens", "output_tokens", "thinking_tokens")},
+                           **{key: response.usage.get(key, 0) for key in keys},
                            "text": response.text[:500], "from_cache": response.from_cache,
                            "attempts": response.attempts, "latency_s": round(response.latency_s, 3)})
 

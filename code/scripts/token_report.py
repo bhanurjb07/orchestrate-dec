@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent.llm import estimate_cost, load_prices  # noqa: E402
 from agent.tools import payload_size  # noqa: E402
 
-TOKENS = ("input_tokens", "cached_tokens", "output_tokens", "thinking_tokens")
+TOKENS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "thinking_tokens")
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -84,14 +84,16 @@ def report(run_dir: Path, limit: int | None = None) -> str:
     totals = defaultdict(float)
     tools: dict[str, dict] = defaultdict(lambda: defaultdict(float))
     lines = ["## Per case", "",
-             "| case | turns | tool calls | input | cached | output | thinking | cost USD |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|"]
+             "| case | turns | tool calls | input | cache read | cache write | largest prompt | output | thinking | cost USD |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for trace in traces:
         turns = turn_tokens(trace, usage_rows)
         tok = {k: sum(t[k] for t in turns) for k in TOKENS}
         model = trace.get("model", "")
         cost = sum(estimate_cost(prices, model, t["input_tokens"], t["output_tokens"] + t["thinking_tokens"],
-                                 t["cached_tokens"]) for t in turns)
+                                 t["cached_tokens"], t["cache_write_tokens"]) for t in turns)
+        largest = max([trace.get("max_prompt_tokens", 0)] + [t["input_tokens"] for t in turns])
+        totals["max_prompt"] = max(totals["max_prompt"], largest)
         calls = measured_calls(trace)
         for call, turn in zip(calls, call_turns(trace, len(calls))):
             bucket = tools[call["tool"]]
@@ -106,7 +108,8 @@ def report(run_dir: Path, limit: int | None = None) -> str:
         totals["cost"] += cost
         totals["first_turn_input"] += turns[0]["input_tokens"] if turns else 0
         lines.append(f"| {trace['case_id']} | {len(turns)} | {len(calls)} | {tok['input_tokens']:,} | "
-                     f"{tok['cached_tokens']:,} | {tok['output_tokens']:,} | {tok['thinking_tokens']:,} | {cost:.4f} |")
+                     f"{tok['cached_tokens']:,} | {tok['cache_write_tokens']:,} | {largest:,} | "
+                     f"{tok['output_tokens']:,} | {tok['thinking_tokens']:,} | {cost:.4f} |")
 
     n = len(traces)
     ratio = totals["cached_tokens"] / totals["input_tokens"] if totals["input_tokens"] else 0.0
@@ -117,7 +120,9 @@ def report(run_dir: Path, limit: int | None = None) -> str:
             f"{totals['turns'] / n:.1f} turns, {totals['calls'] / n:.1f} tool calls",
             f"- first-turn input (system instruction + tool declarations + opening message): "
             f"{totals['first_turn_input'] / n:,.0f} tokens per case, paid again on every turn",
-            f"- cache hit ratio (cached / input tokens): {ratio:.1%}",
+            f"- cache hit ratio (cache read / input tokens): {ratio:.1%}; cache writes "
+            f"{totals['cache_write_tokens'] / n:,.0f} tokens per case",
+            f"- largest single prompt: {totals['max_prompt']:,.0f} tokens",
             f"- average cost per case: ${totals['cost'] / n:.4f}; projected for 500 cases: ${totals['cost'] / n * 500:.2f}",
             ""]
     ranked = sorted(tools.items(), key=lambda kv: -kv[1]["replayed"])

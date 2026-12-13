@@ -15,11 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent.agent import default_dataset, fallback_plan, run_case  # noqa: E402
+from agent.agent import default_dataset, emergency_plan, fallback_plan, run_case  # noqa: E402
 from agent.config import CODE_DIR, Config  # noqa: E402
 from agent.constraints import Constraints  # noqa: E402
-from agent.llm import GeminiClient, usage_summary  # noqa: E402
+from agent.llm import usage_summary  # noqa: E402
 from agent.plan import COLUMNS, Plan  # noqa: E402
+from agent.providers import make_client  # noqa: E402
 from agent.tools import CaseSession  # noqa: E402
 from agent.validate import Context, check_row  # noqa: E402
 from agent.writer import write_output  # noqa: E402
@@ -51,9 +52,25 @@ def select_cases(dataset, sample: bool, cases: str | None) -> list[str]:
     return [c for c in order if c in wanted]
 
 
-def run_all(case_ids: list[str], client, config: Config, run_dir: Path, workers: int) -> dict[str, tuple]:
-    """Run cases in parallel; an unexpected crash becomes a fallback plan for that case."""
-    dataset = default_dataset()
+def recover(dataset, case_id: str, err: BaseException) -> tuple[Plan, dict]:
+    """A plan for a case whose run crashed: the deterministic fallback, or an empty-allocation
+    emergency plan when the fallback itself crashes. Never raises."""
+    reason = f"crash: {type(err).__name__}: {err}"
+    trace = {"case_id": case_id, "fallback": reason, "gate_results": [], "agreement_with_reference": None,
+             "usage": {}}
+    try:
+        plan, _, _ = fallback_plan(CaseSession(dataset, case_id), Constraints(), reason)
+    except Exception as fallback_err:
+        reason = f"{reason}; fallback crashed: {type(fallback_err).__name__}: {fallback_err}"
+        plan = emergency_plan(dataset, case_id, reason)
+        trace.update(fallback=reason, emergency=True)
+    return plan, trace
+
+
+def run_all(case_ids: list[str], client, config: Config, run_dir: Path, workers: int,
+            dataset=None) -> dict[str, tuple]:
+    """Run cases in parallel; an unexpected crash becomes a fallback (or emergency) plan for that case."""
+    dataset = dataset or default_dataset()
     results: dict[str, tuple] = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = {pool.submit(run_case, c, client, config, run_dir, dataset): c for c in case_ids}
@@ -62,10 +79,7 @@ def run_all(case_ids: list[str], client, config: Config, run_dir: Path, workers:
             try:
                 results[case_id] = future.result()
             except Exception as err:
-                reason = f"crash: {type(err).__name__}: {err}"
-                plan, _, _ = fallback_plan(CaseSession(dataset, case_id), Constraints(), reason)
-                results[case_id] = (plan, {"case_id": case_id, "fallback": reason, "gate_results": [],
-                                           "agreement_with_reference": None, "usage": {}})
+                results[case_id] = recover(dataset, case_id, err)
             plan, trace = results[case_id]
             print(f"{case_id}: {'fallback: ' + trace['fallback'] if trace.get('fallback') else 'accepted'}",
                   flush=True)
@@ -98,8 +112,10 @@ def summary(results: dict[str, tuple], run_dir: Path) -> str:
         f"gate rejections: {rejections}",
         f"agreement with reference allocation: {agree}/{len(traces)}",
         f"live LLM calls: {usage['calls']}, cache hits: {usage['cache_hits']}",
-        f"tokens: input {usage['input_tokens']}, output {usage['output_tokens']}, "
+        f"tokens: input {usage['input_tokens']} (cache read {usage['cached_tokens']}, "
+        f"cache write {usage['cache_write_tokens']}), output {usage['output_tokens']}, "
         f"thinking {usage['thinking_tokens']}",
+        f"largest prompt in a case: {max((t.get('max_prompt_tokens', 0) for t in traces), default=0)} tokens",
         f"estimated cost: ${usage['cost_usd']:.4f} (prices from config/prices.json)",
     ])
 
@@ -113,8 +129,9 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = run_dir if run_dir.is_absolute() else CODE_DIR / run_dir
     case_ids = select_cases(default_dataset(), args.sample, args.cases)
-    client = GeminiClient(config, run_id=run_dir.name, runs_dir=run_dir.parent)
-    print(f"running {len(case_ids)} case(s) with {config.agent_model}; run dir {run_dir}", flush=True)
+    client = make_client(config, run_id=run_dir.name, runs_dir=run_dir.parent)
+    print(f"running {len(case_ids)} case(s) with {config.provider}/{config.agent_model}; run dir {run_dir}",
+          flush=True)
 
     results = run_all(case_ids, client, config, run_dir, args.workers or config.workers)
     plans = [results[c][0] for c in case_ids]

@@ -1,7 +1,20 @@
-"""Gemini transport: caching, rate limiting, retries, budget, circuit breaker and usage receipts.
+"""Provider-independent LLM transport: cache, rate limiter, retries, budget, circuit breaker, receipts.
 
-No agent logic lives here. The caller runs tools itself: automatic function calling is disabled and
-the model's Content (including thought signatures) is returned untouched for replay.
+No agent logic and no provider SDK lives here. A provider (agent/providers/) subclasses LLMClient and
+supplies four hooks: how to send one request, how to classify an error for retrying, how to turn its
+reply items into an LLMResponse, and what goes into the cache key. Everything else is shared:
+
+- a JSONL response cache keyed by sha256 of everything that shapes the reply (LLM_OFFLINE replays it);
+- a per-model sliding-window rate limiter;
+- retries with exponential backoff that honour the provider's retry hint;
+- a USD budget reserved before each call and settled with the real usage;
+- a circuit breaker that opens after repeated failures, cools down, then lets one trial call through;
+- usage receipts under runs/<run_id>/ and usage_summary() over them.
+
+Usage dict (every provider): input_tokens = the whole prompt (uncached + cache read + cache write),
+output_tokens = visible output, thinking_tokens = reasoning output (billed as output),
+cached_tokens = prompt tokens read from the provider's cache, cache_write_tokens = prompt tokens
+written to it.
 """
 
 from __future__ import annotations
@@ -17,15 +30,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from google import genai
-from google.genai import errors, types
-
 from agent.config import CODE_DIR, PRICES_FILE, Config
+from agent.messages import AssistantTurn, Message, normalize, to_json
 
-RETRYABLE_CODES = {429, 500, 503}
 CIRCUIT_THRESHOLD = 3
 MAX_BACKOFF_S = 60.0
 RUNS_DIR = CODE_DIR / "runs"
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "thinking_tokens", "cached_tokens", "cache_write_tokens")
 
 
 class LLMError(Exception):
@@ -46,15 +57,36 @@ class ProviderUnavailable(LLMError):
 
 @dataclass
 class LLMResponse:
-    """A normalized model reply."""
+    """A normalized model reply.
+
+    items: the provider's reply as plain JSON, replayed unchanged through `turn`.
+    raw: the provider-native form rebuilt from items (Gemini Content, Anthropic block dicts).
+    """
     text: str
     parsed: Any
     function_calls: list[dict]
-    content: types.Content
+    items: list
     usage: dict
     latency_s: float
     from_cache: bool
     attempts: int = 0
+    provider: str = ""
+    raw: Any = None
+
+    @property
+    def content(self) -> Any:
+        """The provider-native reply (kept for callers written against the Gemini client)."""
+        return self.raw
+
+    @property
+    def turn(self) -> AssistantTurn:
+        """This reply as a conversation message, for exact replay on the next request."""
+        return AssistantTurn(self.provider, tuple(self.items))
+
+
+def full_usage(**counts: int) -> dict:
+    """A usage dict with every TOKEN_FIELDS key (missing counts are 0)."""
+    return {f: int(counts.get(f) or 0) for f in TOKEN_FIELDS}
 
 
 # ---------- prices ----------
@@ -64,19 +96,41 @@ def load_prices(path: Path = PRICES_FILE) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def estimate_cost(prices: dict, model: str, input_tokens: int, output_tokens: int,
-                  cached_tokens: int = 0) -> float:
-    """USD cost of a call. input_tokens is the whole prompt (prompt_token_count); cached_tokens is the
-    part of it served from Gemini's cache, billed at the cached rate (the input rate when none is
-    listed). output_tokens must already include thinking tokens."""
+def price_rates(prices: dict, model: str, prompt_tokens: int) -> dict:
+    """The rate card for a model; for tiered models, the tier that covers this prompt size."""
     rate = prices.get("models", {}).get(model) or prices["default"]
+    for tier in rate.get("tiers", []):
+        if tier.get("max_prompt_tokens") is None or prompt_tokens <= tier["max_prompt_tokens"]:
+            return {**rate, **tier}
+    return rate
+
+
+def estimate_cost(prices: dict, model: str, input_tokens: int, output_tokens: int,
+                  cached_tokens: int = 0, cache_write_tokens: int = 0) -> float:
+    """USD cost of a call.
+
+    input_tokens is the whole prompt; it also picks the price tier. cached_tokens (cache reads) and
+    cache_write_tokens are parts of it billed at their own rates (the input rate when none is
+    listed); the rest is billed at the input rate. output_tokens must already include thinking.
+    """
+    rate = price_rates(prices, model, input_tokens)
     cached = min(max(cached_tokens, 0), input_tokens)
-    cached_rate = rate.get("cached_input_per_1m_usd", rate["input_per_1m_usd"])
-    return ((input_tokens - cached) * rate["input_per_1m_usd"] + cached * cached_rate
+    written = min(max(cache_write_tokens, 0), input_tokens - cached)
+    uncached = input_tokens - cached - written
+    input_rate = rate["input_per_1m_usd"]
+    return (uncached * input_rate
+            + cached * rate.get("cached_input_per_1m_usd", input_rate)
+            + written * rate.get("cache_write_per_1m_usd", input_rate)
             + output_tokens * rate["output_per_1m_usd"]) / 1e6
 
 
-# ---------- serialisation ----------
+def usage_cost(prices: dict, model: str, usage: dict) -> float:
+    """estimate_cost for a usage dict."""
+    return estimate_cost(prices, model, usage["input_tokens"], usage["output_tokens"] + usage["thinking_tokens"],
+                         usage.get("cached_tokens", 0), usage.get("cache_write_tokens", 0))
+
+
+# ---------- cache key ----------
 
 def jsonable(value: Any) -> Any:
     """SDK objects, lists and dicts to plain JSON (bytes such as thought signatures become base64)."""
@@ -90,51 +144,13 @@ def jsonable(value: Any) -> Any:
 
 
 def cache_key(model: str, system_instruction: str | None, contents: Any, tools: Any,
-              schema: Any, temperature: float, max_output_tokens: int,
-              thinking_level: str | None = None) -> str:
-    """sha256 over the canonical JSON of everything that shapes the reply. thinking_level joins the
-    key only when set, so keys of calls without one are unchanged."""
+              schema: Any, temperature: float, max_output_tokens: int, *extra: Any) -> str:
+    """sha256 over the canonical JSON of everything that shapes the reply. Extra values (provider
+    name, thinking settings) join the key only when not None."""
     parts = [model, system_instruction, jsonable(contents), tools, schema, temperature, max_output_tokens]
-    if thinking_level is not None:
-        parts.append({"thinking_level": thinking_level})
+    parts += [e for e in extra if e is not None]
     blob = json.dumps(parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
-def function_declarations(specs: list[dict]) -> list[types.FunctionDeclaration]:
-    """Neutral tool specs (tools.tool_specs()) to Gemini FunctionDeclarations."""
-    declarations = []
-    for spec in specs:
-        params = spec.get("parameters") or {}
-        has_params = bool(params.get("properties"))
-        declarations.append(types.FunctionDeclaration(
-            name=spec["name"], description=spec["description"],
-            parameters=types.Schema.model_validate(params) if has_params else None))
-    return declarations
-
-
-def _usage(metadata: Any) -> dict:
-    """Token counts from usage_metadata (missing counts are 0)."""
-    get = lambda name: int(getattr(metadata, name, None) or 0)  # noqa: E731
-    return {"input_tokens": get("prompt_token_count"), "output_tokens": get("candidates_token_count"),
-            "thinking_tokens": get("thoughts_token_count"), "cached_tokens": get("cached_content_token_count")}
-
-
-def build_response(content: types.Content, usage: dict, latency_s: float, from_cache: bool,
-                   attempts: int, want_json: bool) -> LLMResponse:
-    """Normalize a model Content into an LLMResponse."""
-    parts = content.parts or []
-    text = "".join(p.text for p in parts if p.text and not p.thought)
-    calls = [{"name": p.function_call.name, "args": dict(p.function_call.args or {}), "id": p.function_call.id}
-             for p in parts if p.function_call]
-    parsed = None
-    if want_json and text:
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            parsed = None
-    return LLMResponse(text=text, parsed=parsed, function_calls=calls, content=content, usage=usage,
-                       latency_s=latency_s, from_cache=from_cache, attempts=attempts)
 
 
 # ---------- cache ----------
@@ -206,23 +222,10 @@ class RateLimiter:
             self.sleep(max(wait, 0.01))
 
 
-# ---------- client ----------
-
-def retry_delay_s(err: errors.APIError) -> float | None:
-    """The RetryInfo delay the API returned, in seconds, if any."""
-    details = err.details if isinstance(err.details, dict) else {}
-    for item in details.get("error", {}).get("details", []) or []:
-        delay = str(item.get("retryDelay", "")) if isinstance(item, dict) else ""
-        if delay.endswith("s"):
-            try:
-                return float(delay[:-1])
-            except ValueError:
-                return None
-    return None
-
+# ---------- client base ----------
 
 def is_timeout(err: BaseException) -> bool:
-    """Timeouts from the SDK's HTTP stack or the standard library."""
+    """Timeouts from an SDK's HTTP stack or the standard library."""
     return isinstance(err, TimeoutError) or "timeout" in type(err).__name__.lower()
 
 
@@ -232,11 +235,15 @@ class _Ledger:
     spent_usd: float = 0.0
     reserved_usd: float = 0.0
     consecutive_failures: int = 0
+    opened_at: float | None = None     # clock time the circuit opened
+    trial_in_flight: bool = False      # half-open: one trial call is running
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-class GeminiClient:
-    """Gemini generate_content with our own cache, limiter, retries, budget and receipts."""
+class LLMClient:
+    """Shared generate() pipeline; providers implement the hooks below."""
+
+    name = "base"
 
     def __init__(self, config: Config, prices: dict | None = None, sdk_client: Any = None,
                  run_id: str | None = None, runs_dir: Path = RUNS_DIR,
@@ -254,121 +261,135 @@ class GeminiClient:
         self._sdk_lock = threading.Lock()
         self._receipt_lock = threading.Lock()
 
-    def _client(self) -> Any:
-        """The SDK client, created on first live call with SDK retries turned off."""
-        with self._sdk_lock:
-            if self._sdk is None:
-                if not self.config.api_key:
-                    raise LLMError("GEMINI_API_KEY is not set; set it or use LLM_OFFLINE=1 with a filled cache")
-                self._sdk = genai.Client(api_key=self.config.api_key, http_options=types.HttpOptions(
-                    timeout=int(self.config.timeout_s * 1000),
-                    retry_options=types.HttpRetryOptions(attempts=1)))
-            return self._sdk
+    # --- provider hooks ---
+
+    def _key_extra(self, options: dict) -> tuple:
+        """Provider-specific values that shape the reply (thinking settings); None values are skipped."""
+        return ()
+
+    def _send(self, model: str, system: str | None, conversation: list[Message], tools: list[dict] | None,
+              schema: dict | None, temperature: float, max_output_tokens: int, options: dict) -> tuple[list, dict]:
+        """One live request: (reply items as plain JSON, usage dict)."""
+        raise NotImplementedError
+
+    def _retry_hint(self, err: BaseException) -> tuple[bool, float | None]:
+        """(retryable, delay in seconds the provider asked for)."""
+        return is_timeout(err), None
+
+    def _parse(self, items: list, usage: dict, latency_s: float, from_cache: bool, attempts: int,
+               want_json: bool) -> LLMResponse:
+        """An LLMResponse from reply items."""
+        raise NotImplementedError
+
+    # --- the shared pipeline ---
 
     def generate(self, model: str, system_instruction: str | None, contents: Any,
                  tools: list[dict] | None = None, response_schema: dict | None = None,
                  temperature: float = 0, max_output_tokens: int = 8192, purpose: str = "",
-                 thinking_level: str | None = None) -> LLMResponse:
-        """One model turn. tools are neutral specs (tools.tool_specs()); the caller runs them.
-        thinking_level (minimal/low/medium/high) goes to Gemini's thinking config; None = model default."""
-        key = cache_key(model, system_instruction, contents, tools, response_schema, temperature,
-                        max_output_tokens, thinking_level)
+                 **options: Any) -> LLMResponse:
+        """One model turn. contents is a neutral conversation (agent/messages.py); tools are neutral
+        specs (tools.tool_specs()); the caller runs them. options are provider settings such as
+        thinking_level (Gemini) or thinking_budget (Anthropic); a provider ignores the ones it does
+        not use."""
+        conversation = normalize(contents)
+        key = cache_key(model, system_instruction, to_json(conversation), tools, response_schema, temperature,
+                        max_output_tokens, *self._key_extra(options))
         record = self.cache.get(key)
+        want_json = response_schema is not None
         if record is not None:
-            self._receipt("cache_hits.jsonl", {"model": model, "purpose": purpose, "key": key[:16],
-                                               **record["usage"]})
-            return build_response(types.Content.model_validate(record["content"]), record["usage"],
-                                  0.0, True, 0, response_schema is not None)
+            self._receipt("cache_hits.jsonl", {"provider": self.name, "model": model, "purpose": purpose,
+                                               "key": key[:16], **record["usage"]})
+            return self._parse(record["items"], full_usage(**record["usage"]), 0.0, True, 0, want_json)
         if self.config.offline:
             raise CacheMiss(f"offline and no cached reply for {purpose or model} (key {key[:16]})")
 
-        estimate = self._estimate(model, system_instruction, contents, tools, response_schema, max_output_tokens)
-        self._reserve(estimate)
+        estimate = self._estimate(model, system_instruction, conversation, tools, response_schema, max_output_tokens)
+        trial = self._reserve(estimate)
         try:
-            response = self._call_with_retries(model, contents, self._generate_config(
-                system_instruction, tools, response_schema, temperature, max_output_tokens, thinking_level),
-                response_schema is not None)
+            items, usage, latency, attempts = self._call_with_retries(
+                model, lambda: self._send(model, system_instruction, conversation, tools, response_schema,
+                                          temperature, max_output_tokens, options))
         finally:
             with self.ledger.lock:
                 self.ledger.reserved_usd -= estimate
-
-        u = response.usage
-        cost = estimate_cost(self.prices, model, u["input_tokens"], u["output_tokens"] + u["thinking_tokens"],
-                             u["cached_tokens"])
+                if trial:
+                    self.ledger.trial_in_flight = False
+        usage = full_usage(**usage)
+        cost = usage_cost(self.prices, model, usage)
         with self.ledger.lock:
             self.ledger.spent_usd += cost
-        self.cache.put({"key": key, "model": model, "created": _now(), "usage": u,
-                        "content": jsonable(response.content)})
-        self._receipt("usage.jsonl", {"model": model, "purpose": purpose, **u, "cost_usd": round(cost, 6),
-                                      "latency_s": round(response.latency_s, 3), "attempts": response.attempts})
-        return response
+        self.cache.put({"key": key, "provider": self.name, "model": model, "created": _now(), "usage": usage,
+                        "items": items})
+        self._receipt("usage.jsonl", {"provider": self.name, "model": model, "purpose": purpose, **usage,
+                                      "cost_usd": round(cost, 6), "latency_s": round(latency, 3),
+                                      "attempts": attempts})
+        return self._parse(items, usage, latency, False, attempts, want_json)
 
-    # --- steps of a live call ---
+    def estimate_prompt_tokens(self, system: str | None, conversation: Any, tools: Any) -> int:
+        """~4 characters per token over the system instruction, tools and conversation."""
+        chars = len(json.dumps([system, to_json(normalize(conversation)), tools], ensure_ascii=False,
+                               separators=(",", ":"), default=str))
+        return chars // 4 + 1
 
-    def _generate_config(self, system_instruction: str | None, tools: list[dict] | None,
-                         response_schema: dict | None, temperature: float,
-                         max_output_tokens: int, thinking_level: str | None = None) -> types.GenerateContentConfig:
-        """The SDK request config with automatic function calling disabled."""
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction, temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
-        if thinking_level is not None:
-            config.thinking_config = types.ThinkingConfig(thinking_level=thinking_level.upper())
-        if tools:
-            config.tools = [types.Tool(function_declarations=function_declarations(tools))]
-        if response_schema is not None:
-            config.response_mime_type = "application/json"
-            config.response_schema = types.Schema.model_validate(response_schema)
-        return config
-
-    def _estimate(self, model: str, system_instruction: str | None, contents: Any, tools: Any,
+    def _estimate(self, model: str, system: str | None, conversation: list[Message], tools: Any,
                   schema: Any, max_output_tokens: int) -> float:
-        """Upper-bound cost guess: ~4 characters per input token, full output allowance."""
-        chars = len(json.dumps([system_instruction, jsonable(contents), tools, schema], ensure_ascii=False))
-        return estimate_cost(self.prices, model, chars // 4 + 1, max_output_tokens)
+        """Upper-bound cost guess: ~4 characters per input token, full output allowance, no cache."""
+        prompt = self.estimate_prompt_tokens(system, conversation, [tools, schema])
+        return estimate_cost(self.prices, model, prompt, max_output_tokens)
 
-    def _reserve(self, estimate: float) -> None:
-        """Refuse before calling when the budget or the circuit says no."""
+    def _reserve(self, estimate: float) -> bool:
+        """Refuse before calling when the budget or the circuit says no. Returns True when this call
+        is the half-open trial."""
         with self.ledger.lock:
+            trial = False
             if self.ledger.consecutive_failures >= CIRCUIT_THRESHOLD:
-                raise ProviderUnavailable(f"{self.ledger.consecutive_failures} consecutive provider failures")
+                opened = self.ledger.opened_at if self.ledger.opened_at is not None else self.clock()
+                waited = self.clock() - opened
+                if waited < self.config.circuit_cooldown_s or self.ledger.trial_in_flight:
+                    raise ProviderUnavailable(
+                        f"circuit open after {self.ledger.consecutive_failures} consecutive provider failures "
+                        f"({waited:.0f}s of {self.config.circuit_cooldown_s:.0f}s cool-down"
+                        f"{', trial call running' if self.ledger.trial_in_flight else ''})")
+                trial = True  # half-open: let exactly one call through
             total = self.ledger.spent_usd + self.ledger.reserved_usd + estimate
             if total > self.config.budget_usd:
                 raise BudgetExceeded(f"spent {self.ledger.spent_usd:.4f} + reserved "
                                      f"{self.ledger.reserved_usd:.4f} + this call {estimate:.4f} USD "
                                      f"> LLM_BUDGET_USD {self.config.budget_usd}")
             self.ledger.reserved_usd += estimate
+            self.ledger.trial_in_flight = self.ledger.trial_in_flight or trial
+            return trial
 
-    def _call_with_retries(self, model: str, contents: Any, config: types.GenerateContentConfig,
-                           want_json: bool) -> LLMResponse:
-        """generate_content with backoff on 429/500/503/timeouts; other errors raise at once."""
-        client = self._client()
+    def _call_with_retries(self, model: str, send: Callable[[], tuple[list, dict]]) -> tuple[list, dict, float, int]:
+        """send() with backoff on retryable errors; others raise at once."""
         attempts = 0
         while True:
             attempts += 1
             self.limiter.acquire(model)
             started = self.clock()
             try:
-                raw = client.models.generate_content(model=model, contents=contents, config=config)
+                items, usage = send()
             except Exception as err:
-                retryable = (isinstance(err, errors.APIError) and err.code in RETRYABLE_CODES) or is_timeout(err)
+                retryable, hinted = self._retry_hint(err)
                 if not retryable:
                     raise
                 if attempts > self.config.max_retries:
-                    with self.ledger.lock:
-                        self.ledger.consecutive_failures += 1
+                    self._record_failure()
                     raise
-                hinted = retry_delay_s(err) if isinstance(err, errors.APIError) else None
                 backoff = min(MAX_BACKOFF_S, 2 ** (attempts - 1)) * (0.5 + self.rng())
                 self.sleep(max(hinted or 0.0, backoff))
                 continue
             with self.ledger.lock:
                 self.ledger.consecutive_failures = 0
-            content = raw.candidates[0].content if raw.candidates and raw.candidates[0].content \
-                else types.Content(role="model", parts=[])
-            return build_response(content, _usage(raw.usage_metadata), self.clock() - started, False,
-                                  attempts, want_json)
+                self.ledger.opened_at = None
+            return items, usage, self.clock() - started, attempts
+
+    def _record_failure(self) -> None:
+        """Count a failed call; (re)open the circuit at the threshold."""
+        with self.ledger.lock:
+            self.ledger.consecutive_failures += 1
+            if self.ledger.consecutive_failures >= CIRCUIT_THRESHOLD:
+                self.ledger.opened_at = self.clock()
 
     def _receipt(self, name: str, entry: dict) -> None:
         """Append one usage line under runs/<run_id>/."""
@@ -385,9 +406,6 @@ def _now() -> str:
 
 
 # ---------- usage summary ----------
-
-TOKEN_FIELDS = ("input_tokens", "output_tokens", "thinking_tokens", "cached_tokens")
-
 
 def _read_jsonl(path: Path) -> list[dict]:
     """Rows of a JSONL file, skipping a truncated line."""
