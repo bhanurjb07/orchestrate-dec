@@ -140,10 +140,18 @@ def pair_deliveries(evidence: CaseEvidence, ad_id: str, scope_id: str) -> tuple[
 def primary_metric(evidence: CaseEvidence, ad_id: str, scope_id: str,
                    value_per_outcome: Mapping[str, float] | None = None) -> MetricValue:
     """Primary metric for one (ad, scope) from the latest visible outcome reports."""
+    return primary_for_deliveries(evidence, pair_deliveries(evidence, ad_id, scope_id), value_per_outcome)
+
+
+def primary_for_deliveries(evidence: CaseEvidence, deliveries: Iterable[Delivery],
+                           value_per_outcome: Mapping[str, float] | None = None) -> MetricValue:
+    """Primary metric pooled over any deliveries (e.g. one A/B arm)."""
     req = evidence.request
     if req.objective not in PRIMARY_UNITS:
         raise ValueError(f"unknown objective {req.objective!r}")
-    deliveries = pair_deliveries(evidence, ad_id, scope_id)
+    deliveries = tuple(deliveries)
+    ads = {d.ad_id for d in deliveries}
+    ad_id = next(iter(ads)) if len(ads) == 1 else None
     spend = sum(d.spend_usd for d in deliveries)
     outcome_reports = (r for r in evidence.outcome_reports.visible
                        if r.event == req.success_event and r.stage == "outcome")
@@ -162,7 +170,7 @@ def primary_metric(evidence: CaseEvidence, ad_id: str, scope_id: str,
                        notes=tuple(notes), needs_review=bool(notes), **base)
 
 
-def _objective_value(objective: str, spend: float, outcomes: int, ad_id: str, req,
+def _objective_value(objective: str, spend: float, outcomes: int, ad_id: str | None, req,
                      value_per_outcome: Mapping[str, float] | None,
                      notes: list[str]) -> tuple[float | None, str]:
     """Apply the objective formula to settled spend and outcome counts."""
@@ -174,7 +182,7 @@ def _objective_value(objective: str, spend: float, outcomes: int, ad_id: str, re
             return None, UNAVAILABLE
         return round(spend / outcomes, 2), CONFIRMED
     unit_value = req.outcome_value_usd
-    if unit_value is None and value_per_outcome:
+    if unit_value is None and value_per_outcome and ad_id is not None:
         unit_value = value_per_outcome.get(ad_id)
     if req.incentive_cost_usd is not None:
         notes.append(f"incentive_cost_usd={req.incentive_cost_usd} is set but not deducted; "
@@ -188,10 +196,15 @@ def _objective_value(objective: str, spend: float, outcomes: int, ad_id: str, re
 
 def secondary_metric(evidence: CaseEvidence, ad_id: str, scope_id: str) -> MetricValue:
     """Secondary rate for one (ad, scope) from the latest visible secondary reports."""
+    return secondary_for_deliveries(evidence, pair_deliveries(evidence, ad_id, scope_id))
+
+
+def secondary_for_deliveries(evidence: CaseEvidence, deliveries: Iterable[Delivery]) -> MetricValue:
+    """Secondary rate pooled over any deliveries (e.g. one A/B arm)."""
     req = evidence.request
     if req.secondary_operator not in OPERATORS:
         raise ValueError(f"unknown operator {req.secondary_operator!r}")
-    deliveries = pair_deliveries(evidence, ad_id, scope_id)
+    deliveries = tuple(deliveries)
     reports = (r for r in evidence.secondary_reports.visible if r.metric == req.secondary_metric)
     pick = _pick(deliveries, reports, "numerator", req.as_of)
     notes = list(_missing_notes(pick, "secondary"))

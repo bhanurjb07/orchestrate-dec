@@ -90,42 +90,44 @@ def _date(value: str | None) -> date | None:
     return date.fromisoformat(value) if value else None
 
 
-_QUOTE = {"type": "string", "minLength": 1,
-          "description": "Exact words from the question that state this rule, copied verbatim."}
-_DATE_OR_NULL = {"type": ["string", "null"], "format": "date"}
+_QUOTE = {"type": "string",
+          "description": "Exact words from the question that state this rule, copied verbatim. Never empty."}
+_DATE_OR_NULL = {"type": "string", "nullable": True,
+                 "description": "ISO date YYYY-MM-DD when the question states one, else null."}
 
 
-def _object(properties: dict, description: str) -> dict:
-    """A closed object schema where every property is required (nullable where optional)."""
-    return {"type": "object", "description": description, "properties": properties,
-            "required": list(properties), "additionalProperties": False}
+def _object(properties: dict, description: str, nullable: bool = False) -> dict:
+    """An object schema where every property is required (nullable where optional)."""
+    schema = {"type": "object", "description": description, "properties": properties,
+              "required": list(properties)}
+    if nullable:
+        schema["nullable"] = True
+    return schema
 
 
-CONSTRAINTS_JSON_SCHEMA: dict = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "Constraints stated in the request question",
-    **_object({
-        "excluded_scopes": {"type": "array", "items": _object(
-            {"scope_id": {"type": "string"}, "quote": _QUOTE},
-            "A scope the question says must not be booked in this buy.")},
-        "scope_caps": {"type": "array", "items": _object(
-            {"scope_id": {"type": "string"}, "max_usd": {"type": "number", "minimum": 0},
-             "quote": _QUOTE},
-            "A spend cap for a scope stated in the question, beyond the recorded caps.")},
-        "per_ad_values": {"type": "array", "items": _object(
-            {"ad_id": {"type": "string"}, "value_usd": {"type": "number"},
-             "effective_on": _DATE_OR_NULL, "quote": _QUOTE},
-            "Value per qualifying outcome for one ad, as stated in the question.")},
-        "scope_priority": {"anyOf": [{"type": "null"}, _object(
-            {"scope_ids": {"type": "array", "items": {"type": "string"}}, "quote": _QUOTE},
-            "Scopes the question says to fill first, in order.")]},
-        "test_prices": {"anyOf": [{"type": "null"}, _object(
-            {"per_arm_usd": {"type": ["number", "null"]},
-             "one_time_fees_usd": {"type": ["number", "null"]}, "quote": _QUOTE},
-            "Prices for a proposed test.")]},
-        "test_result_needed_by": {"anyOf": [{"type": "null"}, _object(
-            {"date": {"type": "string", "format": "date"}, "quote": _QUOTE},
-            "Date by which the test result must be available.")]},
-    }, "Rules stated only in the question text. Leave a field empty or null when the question does "
-       "not state it. Never infer a rule without a verbatim quote."),
-}
+# Gemini function-declaration subset: type, properties, required, items, enum, description, nullable.
+CONSTRAINTS_JSON_SCHEMA: dict = _object({
+    "excluded_scopes": {"type": "array", "items": _object(
+        {"scope_id": {"type": "string"}, "quote": _QUOTE},
+        "A scope the question says must not be booked in this buy.")},
+    "scope_caps": {"type": "array", "items": _object(
+        {"scope_id": {"type": "string"},
+         "max_usd": {"type": "number", "description": "Cap in USD, 0 or more."},
+         "quote": _QUOTE},
+        "A spend cap for a scope stated in the question, beyond the recorded caps.")},
+    "per_ad_values": {"type": "array", "items": _object(
+        {"ad_id": {"type": "string"}, "value_usd": {"type": "number"},
+         "effective_on": _DATE_OR_NULL, "quote": _QUOTE},
+        "Value per qualifying outcome for one ad, as stated in the question.")},
+    "scope_priority": _object(
+        {"scope_ids": {"type": "array", "items": {"type": "string"}}, "quote": _QUOTE},
+        "Scopes the question says to fill first, in order; null when not stated.", nullable=True),
+    "test_prices": _object(
+        {"per_arm_usd": {"type": "number", "nullable": True},
+         "one_time_fees_usd": {"type": "number", "nullable": True}, "quote": _QUOTE},
+        "Prices for a proposed test; null when not stated.", nullable=True),
+    "test_result_needed_by": _object(
+        {"date": {"type": "string", "description": "ISO date YYYY-MM-DD."}, "quote": _QUOTE},
+        "Date by which the test result must be available; null when not stated.", nullable=True),
+}, "Rules stated only in the question text. Leave a list empty or an object null when the question "
+   "does not state it. Never infer a rule without a verbatim quote.")

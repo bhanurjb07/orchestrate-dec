@@ -79,86 +79,87 @@ def decision_metrics_from(pairs: Iterable[PairMetrics], rate_counts: bool = Fals
     return [p.to_json(rate_counts=rate_counts) for p in pairs]
 
 
-# ---------- JSON Schema (plain, model-agnostic) ----------
+# ---------- JSON Schema ----------
+# Kept inside the subset Gemini accepts: type, properties, required, items, enum, description,
+# nullable. Cross-field rules (analyzed vs proposed) are stated in descriptions and enforced by
+# agent/validate.py, not by the schema.
 
 _STR = {"type": "string"}
 _NUM = {"type": "number"}
 _STR_LIST = {"type": "array", "items": _STR}
-_SCOPE = {"type": "object", "properties": {"scope_id": _STR}, "required": ["scope_id"],
-          "additionalProperties": False}
+_SCOPE = {"type": "object", "properties": {"scope_id": _STR}, "required": ["scope_id"]}
+
+
+def _nullable(type_name: str, description: str | None = None) -> dict:
+    """A nullable scalar schema."""
+    schema = {"type": type_name, "nullable": True}
+    if description:
+        schema["description"] = description
+    return schema
 
 
 def _metric(name_desc: str, extra: dict | None = None, required: tuple[str, ...] = ()) -> dict:
     """Schema for a primary/secondary metric block."""
     props = {"name": {**_STR, "description": name_desc},
-             "value": {"type": ["number", "null"]},
+             "value": _nullable("number", "null when pending or unavailable"),
              "unit": _STR,
-             "status": {"enum": list(METRIC_STATUSES)}, **(extra or {})}
+             "status": {"type": "string", "enum": list(METRIC_STATUSES)}, **(extra or {})}
     return {"type": "object", "properties": props,
-            "required": ["name", "value", "unit", "status", *required],
-            "additionalProperties": True}
+            "required": ["name", "value", "unit", "status", *required]}
 
 
 PLAN_JSON_SCHEMA: dict = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "Campaign plan (one output.csv row)",
     "type": "object",
+    "description": "One campaign plan, i.e. one output.csv row.",
     "properties": {
         "case_id": _STR,
         "allocations": {"type": "array", "items": {
             "type": "object",
             "properties": {"ad_variant_id": _STR, "scope": _SCOPE,
-                           "allocation_usd": {"type": "number", "minimum": 0}},
-            "required": ["ad_variant_id", "scope", "allocation_usd"],
-            "additionalProperties": False}},
-        "unallocated_budget_usd": {"type": "number", "minimum": 0},
+                           "allocation_usd": {"type": "number", "description": "USD, 0 or more."}},
+            "required": ["ad_variant_id", "scope", "allocation_usd"]}},
+        "unallocated_budget_usd": {"type": "number",
+                                   "description": "budget_usd minus the sum of allocations; 0 or more."},
         "decision_metrics": {"type": "array", "items": {
             "type": "object",
             "properties": {
                 "ad_variant_id": _STR, "scope": _SCOPE,
-                "spend_usd": _NUM, "qualifying_outcomes": {"type": ["integer", "null"]},
+                "spend_usd": _nullable("number"), "qualifying_outcomes": _nullable("integer"),
                 "primary": _metric("the request objective"),
                 "secondary": _metric("the request secondary_metric", {
-                    "operator": {"enum": ["<=", ">="]}, "limit": _NUM,
-                    "meets_limit": {"type": ["boolean", "null"]},
-                    "numerator": {"type": ["integer", "null"]},
-                    "denominator": {"type": ["integer", "null"]},
+                    "operator": {"type": "string", "enum": ["<=", ">="]}, "limit": _NUM,
+                    "meets_limit": _nullable("boolean", "null when the secondary is not confirmed"),
+                    "numerator": _nullable("integer"), "denominator": _nullable("integer"),
                 }, required=("operator", "limit", "meets_limit")),
             },
-            "required": ["ad_variant_id", "scope", "primary", "secondary"],
-            "additionalProperties": True}},
+            "required": ["ad_variant_id", "scope", "primary", "secondary"]}},
         "creative_recommendations": {"type": "array", "items": {
             "type": "object",
-            "properties": {"ad_variant_id": {"type": ["string", "null"]}, "element": _STR,
-                           "proposed_change": _STR, "reference": _STR, "reason": _STR,
-                           "source_id": _STR},
-            "required": ["ad_variant_id", "element", "proposed_change"],
-            "additionalProperties": False}},
+            "properties": {"ad_variant_id": _nullable("string", "null for a new idea with no base ad"),
+                           "element": _STR, "proposed_change": _STR, "reference": _STR,
+                           "reason": _STR, "source_id": _STR},
+            "required": ["ad_variant_id", "element", "proposed_change"]}},
         "comparisons": {"type": "array", "items": {
             "type": "object",
             "properties": {
-                "status": {"enum": list(COMPARISON_STATUSES)},
-                "comparison_id": {"type": ["string", "null"]},
-                "arms": _STR_LIST, "varied": _STR_LIST, "held_fixed": _STR_LIST,
-                "finding": _STR, "decision_rule": _STR,
-                "estimated_cost_usd": _NUM, "available_for_test_usd": _NUM,
-                "fits_budget": {"type": "boolean"}, "fits_deadline": {"type": "boolean"},
+                "status": {"type": "string", "enum": list(COMPARISON_STATUSES)},
+                "comparison_id": _nullable("string", "the ab_tests comparison_id when analyzed; null when proposed"),
+                "arms": {**_STR_LIST, "description": "recorded arm IDs when analyzed; short names when proposed"},
+                "varied": _STR_LIST, "held_fixed": _STR_LIST,
+                "finding": {**_STR, "description": "required when analyzed"},
+                "decision_rule": {**_STR, "description": "required when proposed"},
+                "estimated_cost_usd": _nullable("number"), "available_for_test_usd": _nullable("number"),
+                "fits_budget": _nullable("boolean"),
+                "fits_deadline": _nullable("boolean", "only when the request gives a result deadline"),
+                "sample_size_per_arm": _nullable("integer"),
+                "expected_result_date": _nullable("string", "ISO date YYYY-MM-DD"),
             },
-            "required": ["status", "comparison_id", "arms", "varied", "held_fixed"],
-            "allOf": [
-                {"if": {"properties": {"status": {"const": "analyzed"}}},
-                 "then": {"required": ["finding"], "properties": {"comparison_id": _STR}}},
-                {"if": {"properties": {"status": {"const": "proposed"}}},
-                 "then": {"required": ["decision_rule"],
-                          "properties": {"comparison_id": {"type": "null"}}}},
-            ],
-            "additionalProperties": True}},
+            "required": ["status", "comparison_id", "arms", "varied", "held_fixed"]}},
         "evidence_refs": {"type": "array", "items": {
             "type": "object", "properties": {"source_id": _STR, "detail": _STR},
-            "required": ["source_id", "detail"], "additionalProperties": False}},
-        "rationale": {"type": "string", "minLength": 1},
+            "required": ["source_id", "detail"]}},
+        "rationale": {"type": "string", "description": "Non-empty."},
     },
     "required": ["case_id", "allocations", "unallocated_budget_usd", "decision_metrics",
                  "creative_recommendations", "comparisons", "evidence_refs", "rationale"],
-    "additionalProperties": False,
 }
