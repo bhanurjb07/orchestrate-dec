@@ -12,7 +12,12 @@ Reproduce the raw views with:
 python code/scripts/explore.py            # schemas, row counts, 3 example rows
 python code/scripts/explore.py --joins    # join-key coverage
 python code/scripts/explore.py --case case_01
+python code/scripts/explore.py --nl-values   # regenerates docs/natural_language_values.md
 ```
+
+The agent reads the data through `code/agent/data.py`: `Dataset(root).case_evidence(case_id)`.
+It never drops records reported after `as_of`. Each report collection is split into `visible` and
+`after_cutoff`, and ad limits are split into `in_force`, `future_effective` and `reported_after_cutoff`.
 
 ## 1. Inputs
 
@@ -158,12 +163,72 @@ case_636: 2 × $25 = 50 ≤ 60 gives true. case_637: 50 > 30 gives false.
 
 Formatting seen in the samples: allocations and unallocated amounts are whole numbers, because every budget and cap is whole. Metric values are floats rounded to 2 dp. Pending values are JSON `null`. JSON cells are compact, single-line arrays.
 
-## 7. Open questions
+## 7. Natural-language rules in the data
+
+Some rules live only in free text. Code does not parse them. It applies only the unambiguous rules
+(joins, date cutoffs, eligibility flags, arithmetic) and passes these fields through **verbatim**
+to the LLM agent, which interprets them and cites them. `agent/data.py` keeps every raw text field
+unmodified. The fields are:
+
+- `ad_limits.reason`
+- `outcome_reports.measurement_definition`
+- `ab_tests.changed_element`, `held_fixed` and `assignment_method`
+- the request `question`
+- the campaign brief
+
+The full verbatim list of distinct values with row counts is generated into
+[`natural_language_values.md`](natural_language_values.md) by `python code/scripts/explore.py --nl-values`.
+It has 263 distinct `reason` values across 792 limits and 166 distinct `measurement_definition` values
+across 522 rows; the other 4049 outcome rows have NULL. The frequent values, verbatim:
+
+**`ad_limits.reason`** (values on 10 or more rows; the long tail is 253 values on 1–4 rows each):
+
+| rows | reason |
+| ---: | --- |
+| 68 | Current signed spend clearance for this placement. |
+| 68 | Placement approval for this variant and segment. |
+| 60 | Current approved ceiling for this delivery line. |
+| 34 | Approved local backup capacity. |
+| 34 | Earlier provisional allocation limit. |
+| 34 | Next allocation window after the current booking closes. |
+| 20 | Provisional clearance before the placement review. |
+| 20 | Revised placement clearance after the next inventory check. |
+| 16 | Signed placement clearance for the current rollout. |
+| 10 | Earlier provisional booking quote. The signed quote supersedes it. |
+
+The long tail matters more than its size suggests. Examples:
+
+- Many values start with "Next booking proposal. Different slot requirements after this report becomes visible." and then state a **creative condition**, such as "viewers must see …", a maximum 4-second slot, or English-only body copy.
+- Some state **test prices and timing**: a per-arm media floor, a one-time readout fee, recipients per arm and per day, and review days.
+- Others say a creative is **not bookable**, for example "The creative names the other market's parlour."
+
+Whether a limit applies to today's buy can depend on this text and not only on the dates.
+The date split (`in_force` / `future_effective` / `reported_after_cutoff`) is therefore a starting point for the agent, not the decision.
+
+**`outcome_reports.measurement_definition`** (values on 7 or more rows):
+
+| rows | stage | definition |
+| ---: | --- | --- |
+| 60 | outcome | Final attributed outcome for the randomized placement pilot. Deduplicated within the assignment roster and counted under the campaign’s qualifying outcome rule. |
+| 60 | outcome | Final unique qualifying outcomes after reconciliation. |
+| 60 | outcome | Qualification review still open for this cohort. |
+| 28 | funnel | Tracked starts of the next step in the peer exercise. |
+| 20 | funnel | Dashboard placeholder. The signed qualifying outcome report controls the decision. |
+| 19 | funnel | Session denominator for this dashboard. The final day is incomplete. |
+| 7 | funnel | Paid outbound clicks. Reporting window 2026-12-03 through 2026-12-09. |
+
+The long tail is mostly per-campaign event definitions, such as "A merchant received its first verified payment.", and
+"Signed review replacing the cumulative snapshot. Exclusions include …" (the superseding reports in open question 5).
+Whether a definition matches the request's qualifying outcome, and whether a value is final, partial or
+superseded, is for the agent to judge. Code only surfaces the text beside the counts.
+
+## 8. Open questions
 
 1. **Statuses never seen in the samples.** When should a value be `partial_window`, `unavailable` or `projected`?
    - Likely triggers: a funnel row marked "final day is incomplete", NULL outcome counts with "qualification review still open" (62 scored rows), and secondary reports whose `window_days` has not elapsed by as_of.
    - We don't know whether a pending *primary* blocks funding the way a pending secondary does.
 2. **Eligible scopes with `max_spend_usd` NULL** (80 scored, 0 samples). Is the scope uncapped (budget only), or not bookable?
+   **Answer (hypothesis):** no scope cap is recorded. Treat the scope as limited only by budget and ad limits, and flag it in the plan.
 3. **Several ad limits per (scope, ad)** (368 scored rows; reasons like "provisional", "signed", "revised", "next window", "superseded"). Is "latest `effective_on` ≤ as_of" right, or should a *signed* limit override a later provisional one? Limits with future `effective_on` probably matter only for test timing or later windows.
 4. **`remaining_capacity`** (17 scored, 1 sample where it does not bind). Is it an outcome-unit capacity that should cap spend at roughly `capacity × cost per outcome`?
 5. **Superseding outcome reports** (167 scored delivery/event pairs). Does a later "signed review" replace an earlier cumulative snapshot even when its count is lower? We assume yes: latest visible wins.
