@@ -3,67 +3,14 @@
 import csv
 import json
 import sys
-from datetime import date
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent.data import (DEFAULT_DATASET, AdLimitSplit, CaseEvidence, CutoffSplit, Dataset,  # noqa: E402
-                        Delivery, OutcomeReport, PeerEvidence, Request, Scope, SecondaryReport,
-                        split_reports)
+from agent.data import DEFAULT_DATASET, Dataset  # noqa: E402
 from agent.metrics import pair_metrics, primary_metric, secondary_metric  # noqa: E402
-
-AS_OF = date(2026, 1, 10)
-EMPTY = CutoffSplit((), ())
-
-
-def request(**overrides) -> Request:
-    """A cost_per_outcome request with a <= 10% limit, overridable per test."""
-    fields = dict(case_id="case_t", campaign_id="campaign_t", question="Q", as_of=AS_OF,
-                  decision_deadline=None, budget_usd=100.0, objective="cost_per_outcome",
-                  success_event="sale", outcome_value_usd=None, incentive_cost_usd=None,
-                  secondary_metric="return_rate", secondary_operator="<=",
-                  secondary_limit_pct=10.0, source="sample")
-    fields.update(overrides)
-    return Request(**fields)
-
-
-def scope(scope_id: str = "scope_1", eligible: bool = True) -> Scope:
-    """A scope with only the fields metrics care about."""
-    return Scope(scope_id, "case_t", "US", "R", "aud", "FB", "feed", "mobile", "iOS", "en", "18+",
-                 eligible, 50.0)
-
-
-def delivery(delivery_id: str, spend: float, scope_id: str = "scope_1", ad_id: str = "ad_1") -> Delivery:
-    """A delivery of ad_1 in scope_1 unless told otherwise."""
-    return Delivery(delivery_id, scope_id, ad_id, date(2026, 1, 1), 100, 10, 10, None, spend)
-
-
-def outcome(report_id: str, delivery_id: str, count, reported: str, settles: str | None = None,
-            definition: str | None = None) -> OutcomeReport:
-    """An outcome-stage report for the 'sale' event."""
-    return OutcomeReport(report_id, delivery_id, "sale", "outcome", count, date.fromisoformat(reported),
-                         date.fromisoformat(settles) if settles else None, definition)
-
-
-def secondary(report_id: str, delivery_id: str, num, den: int, reported: str,
-              settles: str | None = None) -> SecondaryReport:
-    """A return_rate report."""
-    return SecondaryReport(report_id, delivery_id, "return_rate", num, den, 3,
-                           date.fromisoformat(reported), date.fromisoformat(settles) if settles else None)
-
-
-def evidence(deliveries, outcomes=(), secondaries=(), scopes=None, **req) -> CaseEvidence:
-    """Assemble a CaseEvidence, splitting reports at AS_OF like the data layer does."""
-    return CaseEvidence(
-        request=request(**req), brief=None, scopes=tuple(scopes or [scope()]),
-        deliveries=tuple(deliveries), ads=(),
-        outcome_reports=split_reports(outcomes, AS_OF),
-        secondary_reports=split_reports(secondaries, AS_OF),
-        ad_limits=AdLimitSplit((), (), ()), ab_arms=EMPTY, video_segments=EMPTY,
-        peers=PeerEvidence((), (), (), EMPTY, EMPTY, EMPTY),
-    )
+from builders import delivery, evidence, outcome, scope, secondary  # noqa: E402
 
 
 def test_latest_visible_report_wins() -> None:
