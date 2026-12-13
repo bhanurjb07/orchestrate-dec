@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent.config import CODE_DIR, PRICES_FILE, Config
-from agent.messages import AssistantTurn, Message, normalize, to_json
+from agent.messages import IMAGE_TOKEN_ESTIMATE, AssistantTurn, Message, image_count, normalize, to_json
 
 CIRCUIT_THRESHOLD = 3
 MAX_BACKOFF_S = 60.0
@@ -327,9 +327,10 @@ class LLMClient:
 
     def estimate_prompt_tokens(self, system: str | None, conversation: Any, tools: Any) -> int:
         """~4 characters per token over the system instruction, tools and conversation."""
-        chars = len(json.dumps([system, to_json(normalize(conversation)), tools], ensure_ascii=False,
+        conversation = normalize(conversation)
+        chars = len(json.dumps([system, to_json(conversation), tools], ensure_ascii=False,
                                separators=(",", ":"), default=str))
-        return chars // 4 + 1
+        return chars // 4 + 1 + IMAGE_TOKEN_ESTIMATE * image_count(conversation)
 
     def _estimate(self, model: str, system: str | None, conversation: list[Message], tools: Any,
                   schema: Any, max_output_tokens: int) -> float:

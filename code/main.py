@@ -2,11 +2,13 @@
 
     python main.py --sample [--cases case_01,case_03] [--run-dir runs/dev] [--workers N] [--offline]
     python main.py                      # scored run: every scored request -> ../output.csv
+    python main.py --prepare-media [--sample] [--cases ...]   # describe the creatives first, then exit
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,6 +21,7 @@ from agent.agent import default_dataset, emergency_plan, fallback_plan, run_case
 from agent.config import CODE_DIR, Config  # noqa: E402
 from agent.constraints import Constraints  # noqa: E402
 from agent.llm import usage_summary  # noqa: E402
+from agent.media import describe_creative  # noqa: E402
 from agent.plan import COLUMNS, Plan  # noqa: E402
 from agent.providers import make_client  # noqa: E402
 from agent.tools import CaseSession  # noqa: E402
@@ -36,6 +39,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-dir", help="run directory (default runs/<UTC timestamp>, relative to code/)")
     parser.add_argument("--workers", type=int, help="parallel cases (default LLM_WORKERS)")
     parser.add_argument("--offline", action="store_true", help="replay the LLM cache only; no network")
+    parser.add_argument("--prepare-media", action="store_true",
+                        help="describe every creative of the selected cases and their peers, then exit")
     return parser.parse_args(argv)
 
 
@@ -86,6 +91,47 @@ def run_all(case_ids: list[str], client, config: Config, run_dir: Path, workers:
     return results
 
 
+def creative_ads(dataset, case_ids: list[str]) -> list:
+    """Ads of the cases and of their peers, each once, in case order."""
+    ads: dict = {}
+    for case_id in case_ids:
+        evidence = dataset.case_evidence(case_id)
+        for ad in evidence.ads + evidence.peers.ads:
+            ads.setdefault(ad.ad_id, ad)
+    return list(ads.values())
+
+
+def prepare_media(case_ids: list[str], client, config: Config, run_dir: Path, workers: int,
+                  dataset=None, cache_dir: Path | None = None, describe=describe_creative) -> dict:
+    """Describe every creative the cases can cite, through the client's rate limit, budget and
+    receipts (purpose media:<ad_id>). Ads sharing a file wait for its first description and reuse it.
+    A failure is recorded per ad, never raised. Writes media_report.json in the run dir."""
+    dataset = dataset or default_dataset()
+    groups: dict = {}
+    for ad in creative_ads(dataset, case_ids):
+        groups.setdefault(ad.media_path or f"none:{ad.ad_id}", []).append(ad)
+    report: dict[str, dict] = {}
+
+    def describe_group(ads: list) -> None:
+        for ad in ads:
+            try:
+                facts = describe(ad, client, config, dataset=dataset, cache_dir=cache_dir)
+                report[ad.ad_id] = {"status": facts.status, "media_type": facts.media_type,
+                                    **({"reason": facts.reason} if facts.reason else {})}
+            except Exception as err:  # one bad creative must not stop the batch
+                report[ad.ad_id] = {"status": "failed", "error": f"{type(err).__name__}: {err}"}
+            print(f"{ad.ad_id}: {report[ad.ad_id]['status']}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for future in as_completed([pool.submit(describe_group, ads) for ads in groups.values()]):
+            future.result()
+    counts = Counter(r["status"] for r in report.values())
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "media_report.json").write_text(json.dumps({"cases": case_ids, "counts": dict(counts), "ads": report},
+                                                          indent=1, sort_keys=True), encoding="utf-8")
+    return {"ads": len(report), "files": len(groups), "counts": dict(counts)}
+
+
 def row_errors(plans: list[Plan]) -> dict[str, list[str]]:
     """Output-contract errors per case, from agent/validate.py."""
     dataset = default_dataset()
@@ -130,6 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = run_dir if run_dir.is_absolute() else CODE_DIR / run_dir
     case_ids = select_cases(default_dataset(), args.sample, args.cases)
     client = make_client(config, run_id=run_dir.name, runs_dir=run_dir.parent)
+    if args.prepare_media:
+        print(f"describing creatives of {len(case_ids)} case(s) with {config.provider}/{config.media_model}; "
+              f"run dir {run_dir}", flush=True)
+        result = prepare_media(case_ids, client, config, run_dir, args.workers or config.workers)
+        usage = usage_summary(run_dir)["total"]
+        print(f"ads: {result['ads']} ({result['files']} media files); statuses: {result['counts']}")
+        print(f"live LLM calls: {usage['calls']}, cache hits: {usage['cache_hits']}, "
+              f"estimated cost: ${usage['cost_usd']:.4f}")
+        return 0 if not result["counts"].get("failed") else 1
     print(f"running {len(case_ids)} case(s) with {config.provider}/{config.agent_model}; run dir {run_dir}",
           flush=True)
 

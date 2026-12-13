@@ -189,6 +189,7 @@ def run_case(case_id: str, client: Any, config: Config, run_dir: Path,
     """Investigate one case with the LLM and return (plan, trace); never raises on LLM failure."""
     started = time.monotonic()
     session = CaseSession(dataset or default_dataset(), case_id)
+    session.media_model = config.media_model  # read descriptions made by the configured media model
     version, system, frozen_specs, prefix_sha256 = static_prefix()
     specs = list(frozen_specs)
     conversation: list = [UserText(opening_message(case_id))]

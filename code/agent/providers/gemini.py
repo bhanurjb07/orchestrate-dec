@@ -13,7 +13,7 @@ from google import genai
 from google.genai import errors, types
 
 from agent.llm import LLMClient, LLMError, LLMResponse, full_usage, is_timeout, jsonable
-from agent.messages import AssistantTurn, Message, ToolResults, UserText
+from agent.messages import AssistantTurn, Message, ToolResults, UserImage, UserText
 
 RETRYABLE_CODES = {429, 500, 503}
 
@@ -64,6 +64,8 @@ def to_contents(conversation: list[Message]) -> list[types.Content]:
     for message in conversation:
         if isinstance(message, UserText):
             user_parts.append(types.Part(text=message.text))
+        elif isinstance(message, UserImage):
+            user_parts.append(types.Part(inline_data=types.Blob(data=message.data, mime_type=message.mime_type)))
         elif isinstance(message, ToolResults):
             user_parts.extend(types.Part(function_response=types.FunctionResponse(
                 name=r.name, id=r.call_id, response=r.output)) for r in message.results)

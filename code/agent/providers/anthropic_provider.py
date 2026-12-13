@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from typing import Any
@@ -31,7 +32,7 @@ from anthropic.types import (RedactedThinkingBlockParam, TextBlockParam, Thinkin
                              ToolUseBlockParam)
 
 from agent.llm import LLMClient, LLMError, LLMResponse, full_usage
-from agent.messages import AssistantTurn, Message, ToolResults, UserText
+from agent.messages import AssistantTurn, Message, ToolResults, UserImage, UserText
 
 RETRYABLE_STATUS = {408, 429, 500, 529}
 CACHE = {"type": "ephemeral"}
@@ -91,6 +92,9 @@ def to_messages(conversation: list[Message]) -> list[dict]:
     for message in conversation:
         if isinstance(message, UserText):
             user.append({"type": "text", "text": message.text})
+        elif isinstance(message, UserImage):
+            user.append({"type": "image", "source": {"type": "base64", "media_type": message.mime_type,
+                                                     "data": base64.b64encode(message.data).decode("ascii")}})
         elif isinstance(message, ToolResults):
             user.extend({"type": "tool_result", "tool_use_id": r.call_id,
                          "content": json.dumps(r.output, ensure_ascii=False, separators=(",", ":")),

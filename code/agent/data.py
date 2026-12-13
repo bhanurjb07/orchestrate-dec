@@ -417,6 +417,14 @@ class Dataset:
             video_segments=split_reports(self._collect(self._segments, ids), request.as_of),
         )
 
+    def segment_windows(self, media_path: str) -> list[tuple[int, int]]:
+        """Distinct (start_ms, end_ms) video segment windows on deliveries of every ad that uses this
+        media file. Timing only, no metrics, so the same windows serve every case and cutoff."""
+        ads = [a.ad_id for a in self.ads.values() if a.media_path == media_path]
+        windows = {(s.segment_start_ms, s.segment_end_ms) for ad_id in ads
+                   for d in self._deliveries_by_ad.get(ad_id, ()) for s in self._segments.get(d.delivery_id, ())}
+        return sorted(windows)
+
     def comparisons(self) -> dict[str, tuple[AbArm, ...]]:
         """All A/B arms grouped by comparison_id."""
         arms = [arm for group in self._arms.values() for arm in group]

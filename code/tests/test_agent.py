@@ -95,7 +95,7 @@ def last_function_responses(client: ScriptedClient) -> list[dict]:
 
 def test_prompt_is_versioned() -> None:
     version, system = load_prompt()
-    assert version == "agent-v2"
+    assert version == "agent-v3"
     assert "get_case_overview" in system.split("## Protocol")[1].split("\n2.")[0]
     assert "submit_plan" in system and "untrusted" in system and "PROMPT_VERSION" not in system
 
@@ -223,7 +223,7 @@ def test_trace_file_has_required_fields(tmp_path) -> None:
     for key in ("prompt_version", "model", "tool_calls", "gate_results", "constraints", "final_plan",
                 "fallback", "agreement_with_reference", "usage", "latency_s"):
         assert key in saved, key
-    assert saved["prompt_version"] == "agent-v2" and saved["model"] == "fake-model"
+    assert saved["prompt_version"] == "agent-v3" and saved["model"] == "fake-model"
     assert saved["thinking_level"] == "low" and len(saved["prefix_sha256"]) == 64
     assert all({"input_tokens", "cached_tokens", "output_tokens", "thinking_tokens"} <= set(t) for t in saved["turns"])
     assert all(c["result_chars"] > 0 and c["result_tokens_est"] > 0 for c in saved["tool_calls"])

@@ -82,6 +82,26 @@ agent ask for submit_plan, then fall back, if a case's prompt keeps growing past
 - Manual live check: `python code/scripts/llm_smoke.py`.
 - Token use of a run: `python code/scripts/token_report.py code/runs/<run_id>` (notes in `docs/token_notes.md`).
 
+## Creative inspection (images and videos)
+
+- `agent/frames.py` extracts video frames with the ffmpeg binary bundled in `imageio-ffmpeg`, so
+  nothing is installed system-wide. It takes one frame per second up to 20 s, otherwise one every
+  2 s, plus every segment-window boundary, at most 24 frames, long side at most 768 px.
+- `agent/media.py` has `describe_creative`.
+  - It sends the image or the labelled frames to `MEDIA_MODEL` with `prompts/media_describe.md`.
+  - The reply must match a schema; one retry is allowed.
+  - Results are cached in `code/cache/media/<ad_id>.json`, keyed by file sha256, model and prompt
+    version, so ads that share a file share one description.
+  - Ad copy and CTA always come from `ads.sqlite`.
+- To describe creatives before a run: `python main.py --prepare-media [--sample] [--cases ...]`. It
+  goes through the same rate limit, budget and receipts as the agent (`media:<ad_id>`). With
+  `--offline` it only reads the cache.
+- The agent tool `inspect_creative(ad_id)` returns the cached description, or
+  `status: not_described` with the copy and CTA. It also returns the ad's video segment rows with
+  `MM:SS–MM:SS` windows.
+- Survey of the media and of how the samples cite creatives: `python code/scripts/survey_media.py`
+  (notes in `docs/media_notes.md`).
+
 ## Running the agent
 
 From `code/`:

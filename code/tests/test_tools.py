@@ -39,6 +39,7 @@ def all_calls(session: CaseSession) -> list[tuple[str, dict]]:
     calls += [("get_delivery_reports", {"delivery_id": d}) for d in deliveries]
     calls += [("get_video_segments", {"delivery_id": d}) for d in deliveries]
     calls += [("get_ad", {"ad_id": a}) for a in ads]
+    calls += [("inspect_creative", {"ad_id": a}) for a in ads]
     calls += [("simulate_allocation", NO_CONSTRAINTS),
               ("estimate_test_cost", {"per_arm_usd": 25, "available_usd": 60, "result_needed_by": "2026-07-01",
                                       "start_date": "2026-06-20", "delivery_days": 3, "reporting_days": 2})]
