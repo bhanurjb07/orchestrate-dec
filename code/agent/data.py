@@ -417,6 +417,29 @@ class Dataset:
             video_segments=split_reports(self._collect(self._segments, ids), request.as_of),
         )
 
+    def comparisons(self) -> dict[str, tuple[AbArm, ...]]:
+        """All A/B arms grouped by comparison_id."""
+        arms = [arm for group in self._arms.values() for arm in group]
+        return {cid: tuple(a) for cid, a in _group(arms, "comparison_id").items()}
+
+    def record_dates(self) -> dict[str, date | None]:
+        """Every citable record ID mapped to its date (None when the record has no date)."""
+        index: dict[str, date | None] = {}
+        index.update({cid: None for cid in self.requests})
+        index.update({r.campaign_id: None for r in self.requests.values()})
+        index.update({a.campaign_id: None for a in self.ads.values()})
+        index.update({sid: None for sid in self.scopes})
+        index.update({aid: None for aid in self.ads})
+        index.update({d.delivery_id: d.delivery_date for d in self.deliveries.values()})
+        for group in (self._outcomes, self._secondary):
+            index.update({r.report_id: r.reported_on for rs in group.values() for r in rs})
+        index.update({s.segment_report_id: s.reported_on for ss in self._segments.values() for s in ss})
+        index.update({l.limit_id: l.reported_on for ls in self._limits.values() for l in ls})
+        for cid, arms in self.comparisons().items():
+            index[cid] = max(a.reported_on for a in arms)
+            index.update({a.arm_id: None for a in arms})  # arm IDs repeat across comparisons
+        return index
+
     @staticmethod
     def _collect(index: dict[str, list[T]], keys: Iterable[str]) -> list[T]:
         """Concatenate index entries for the given keys."""

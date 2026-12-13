@@ -47,17 +47,21 @@ class PairMetrics:
     primary: MetricValue
     secondary: MetricValue
 
-    def to_json(self) -> dict:
-        """Return the decision_metrics_json object for this pair."""
+    def to_json(self, rate_counts: bool = False) -> dict:
+        """Return the decision_metrics_json object for this pair, shaped like the samples."""
         p, s = self.primary, self.secondary
+        value = int(p.value) if p.unit == "count" and p.value is not None else p.value
+        secondary = {"name": s.name, "value": s.value, "unit": s.unit, "status": s.status,
+                     "operator": s.operator, "limit": s.limit, "meets_limit": s.meets_limit}
+        if rate_counts:
+            secondary.update(numerator=s.numerator, denominator=s.denominator)
         return {
             "ad_variant_id": self.ad_id,
             "scope": {"scope_id": self.scope_id},
             "spend_usd": p.spend_usd,
             "qualifying_outcomes": p.qualifying_outcomes,
-            "primary": {"name": p.name, "value": p.value, "unit": p.unit, "status": p.status},
-            "secondary": {"name": s.name, "value": s.value, "unit": s.unit, "status": s.status,
-                          "operator": s.operator, "limit": s.limit, "meets_limit": s.meets_limit},
+            "primary": {"name": p.name, "value": value, "unit": p.unit, "status": p.status},
+            "secondary": secondary,
         }
 
 
