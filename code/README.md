@@ -62,3 +62,19 @@ it with no network), per-model rate limit, retries on 429/500/503/timeouts, a US
 circuit breaker, and usage receipts in `code/runs/<run_id>/usage.jsonl`. Prices come only from
 `code/config/prices.json` (placeholders until verified). Manual live check:
 `python code/scripts/llm_smoke.py`.
+
+## Running the agent
+
+From `code/`:
+
+```
+python main.py --sample --run-dir runs/dev              # 37 sample cases -> runs/dev/sample_predictions.csv
+python scripts/compare_samples.py runs/dev/sample_predictions.csv
+python main.py                                          # scored cases -> ../output.csv
+```
+
+`--cases a,b` runs a subset, `--workers N` sets parallel cases, `--offline` replays the LLM cache only.
+The system prompt is `prompts/agent_system.md` (versioned by its first line). Each case writes a trace
+to `runs/<run_id>/traces/<case_id>.json`. When the agent cannot finish (3 rejected submissions, 20 tool
+calls, no submit_plan, budget, circuit breaker or cache miss) the case gets the deterministic reference
+plan and the trace records why.

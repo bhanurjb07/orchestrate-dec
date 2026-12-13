@@ -42,13 +42,16 @@ def ordered(plans: Iterable[Plan], order: list[str]) -> list[Plan]:
 
 
 def write_output(plans: Iterable[Plan], path: Path | str, requests: Path = REQUESTS,
-                 template: Path = TEMPLATE) -> Path:
-    """Write UTF-8, LF-terminated output.csv via a temp file and os.replace."""
+                 template: Path = TEMPLATE, order: list[str] | None = None) -> Path:
+    """Write UTF-8, LF-terminated output.csv via a temp file and os.replace.
+
+    Rows follow `order` when given (e.g. a sample or partial run), else the request file.
+    """
     path = Path(path)
     header = template_header(template)
     if tuple(header) != COLUMNS:
         raise ValueError(f"template header {header} differs from plan columns {list(COLUMNS)}")
-    rows = [plan.to_row() for plan in ordered(plans, request_order(requests))]
+    rows = [plan.to_row() for plan in ordered(plans, order if order is not None else request_order(requests))]
     fd, tmp = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=path.parent or ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
