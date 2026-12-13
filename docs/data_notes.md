@@ -101,7 +101,7 @@ Coverage from `explore.py --joins`: every child key finds its parent. All 500 sc
 | A visible secondary report with `numerator` NULL and `settles_on > as_of` gives `status: "pending"`, `value: null`, `meets_limit: null`. | confirmed on case_01 (secondary-report_04), case_03 (secondary-report_30, _41), case_12 (secondary-report_208, _217); all 64 pending rows |
 | A pending secondary blocks funding for that (ad, scope), even when its primary metric is the best. | confirmed on case_01 (Seattle ad_12), case_03 (Chicago ad_11), case_12 (ad_52) |
 | An ad limit applies when `effective_on <= as_of` and `reported_on <= as_of`. With several limits for one (scope, ad), use the one with the latest `effective_on`. | confirmed on case_01 (ad-limit_01 effective = as_of, binding at $55). Samples have only 10 limits, with one per pair and none in the future. The scored set has 184 future-effective limits, 116 reported after as_of and 368 repeated pairs: **hypothesis** for those. |
-| Outcome counts that are NULL with `settles_on > as_of` ("Qualification review still open") mean the primary is pending. | **hypothesis**: 62 scored rows, none in the samples |
+| Outcome counts that are NULL with `settles_on > as_of` ("Qualification review still open") mean the primary is pending. | implemented and unit-tested; **still a hypothesis**: 62 scored rows, none in the samples. Gives 31 pending primaries across the scored pairs. |
 | Delivery dates never fall after `as_of`, and `ab_tests.reported_on` is always on or before `as_of`. | checked: no filtering needed today |
 | Contribution terms in the question carry their own "published and effective on" dates (case_36). | **hypothesis**: apply them only when the date is on or before as_of |
 
@@ -111,8 +111,8 @@ Notation for one (ad, scope) pair: `spend` = Σ `delivery_report.spend_usd`; `ou
 
 | field | formula | status |
 | --- | --- | --- |
-| `spend_usd` | Σ spend over the pair's deliveries | confirmed on all 37 samples (always one delivery per pair) |
-| `qualifying_outcomes` | `outcomes` as defined above | confirmed on all 37 samples |
+| `spend_usd` | Σ spend over the pair's deliveries | confirmed on all 270 sample rows by `check_metrics.py` (always one delivery per pair there) |
+| `qualifying_outcomes` | `outcomes` as defined above | confirmed on all 270 sample rows by `check_metrics.py` |
 | primary `cost_per_outcome` | `round(spend / outcomes, 2)`, unit `USD`. case_01: 72/12 = 6.0, 72/8 = 9.0, 90/15 = 6.0, 90/9 = 10.0 | confirmed on case_01; all 244 rows |
 | primary `net_value` | `outcomes × outcome_value_usd − spend`, unit `USD`. case_12: 19×26 − 58 = 436, 15×26 − 61 = 329 | confirmed on case_12, case_27 (16 rows) |
 | net value per $ (ranking) | `net_value / spend`. case_12: 329/61 = 5.39 vs 343/73 = 4.70 (quoted in the rationale) | confirmed on case_12 |
@@ -121,8 +121,53 @@ Notation for one (ad, scope) pair: `spend` = Σ `delivery_report.spend_usd`; `ou
 | secondary rate | `round(num / den × 100, 2)`, unit `percent`. case_01: 3/25 = 12.0, 1/30 = 3.33. case_03: 4/21 = 19.05 | confirmed on case_01, case_03; all 206 confirmed rows |
 | `meets_limit` | `rate <= limit` for `<=`, `rate >= limit` for `>=`. Pending gives `null`. case_03: 1/15 = 6.67 fails a 6% limit. | confirmed on case_03; all 206 rows, including 4 `>=` samples |
 | largest tolerated count | `floor(limit% × den)`. case_03: floor(0.06 × 23) = 1 late order (the cohort logged 4) | confirmed in case_03's rationale only |
-| pooled deliveries | add spend, counts, num and den, then divide | **hypothesis**: 10 scored pairs, 0 samples |
-| `partial_window`, `unavailable`, `projected` statuses | never appear in the samples, where every primary is `confirmed` and every secondary is `confirmed` or `pending` | **hypothesis** (see open questions) |
+| pooled deliveries | add spend, counts, num and den, then divide | implemented and unit-tested; **still a hypothesis** against the data: 10 scored pairs, 0 samples |
+| `unavailable` status | no visible report for a used delivery, a NULL value that has already settled, zero outcomes (cost per outcome), zero denominator, or a `net_value` case with no per-outcome value | implemented; **hypothesis** (no sample has one). In the scored set: 10 cost-per-outcome pairs with a final count of 0, and 32 net-value pairs whose value is only in the question. |
+| `partial_window`, `projected` statuses | never appear in the samples. The engine never assigns them: it keeps `confirmed`, attaches the verbatim `measurement_definition`, and sets `needs_review=True` | left to the agent |
+
+### Metric engine (`code/agent/metrics.py`)
+
+`pair_metrics(evidence)` reproduces `decision_metrics_json` for **all 270 rows in the 37 samples**:
+the primary value and status, the secondary value and status, and `meets_limit`. Run
+`python code/scripts/check_metrics.py` to see it. It reports 270 matched, 0 differing, 0 extra and 0 missing.
+
+How the engine works:
+
+- It uses only `visible` reports. For each delivery it takes the latest `reported_on`; on a tie, the highest report number.
+- It pools a pair's deliveries by summing before dividing, and rounds to 2 dp at the end.
+- Report status:
+  - `confirmed`: the value is present and settled (`settles_on` empty or ≤ as_of).
+  - `pending`: the value is NULL and settles after as_of. A value that is present but settles later is also `pending`; this never occurs in the data.
+  - `unavailable`: see the table above.
+- Combining deliveries: any `unavailable` makes the pair `unavailable`, otherwise any `pending` makes it `pending`.
+- `max_confirmed_outcomes` reports a measured 0 as `confirmed` 0, not `unavailable`.
+- `needs_review` is set whenever a used report carries a `measurement_definition` (verbatim in `notes`), or something is missing. The engine does not read the text to decide whether a window is incomplete.
+- `net_value`:
+  - It uses `outcome_value_usd`, otherwise an optional per-ad `value_per_outcome` mapping that the agent will supply. It never parses the question.
+  - When `incentive_cost_usd` is set, the engine does **not** deduct it. It adds a note, because the contribution terms in the question may already net it. The `outcomes × (contribution − incentive)` formula above stays a hypothesis for the agent to apply.
+
+Over the 500 scored cases the engine produces 1107 pairs:
+
+| primary status | pairs |
+| --- | ---: |
+| cost_per_outcome confirmed | 889 |
+| cost_per_outcome pending | 28 |
+| cost_per_outcome unavailable | 10 |
+| net_value confirmed | 82 |
+| net_value unavailable | 32 |
+| net_value pending | 2 |
+| max_confirmed_outcomes confirmed | 63 |
+| max_confirmed_outcomes pending | 1 |
+
+Secondary metrics: 1095 confirmed, 12 pending. 10 pairs are pooled and 178 are flagged `needs_review`.
+
+**Still unverified against a worked plan:**
+
+- latest-wins for superseding *outcome* reports
+- pooling
+- pending or unavailable primaries
+- `net_value` from question-text values and incentives
+- anything `partial_window` or `projected`
 
 ### Which rows go into `decision_metrics_json`
 
