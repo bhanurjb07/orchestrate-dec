@@ -1,22 +1,22 @@
 # Token usage and cost
 
-Run: `final`, the run that produced the submitted output.csv. Source: the per-call receipts in `usage.jsonl` (cache hits are replayed replies and are not billed).
+Run: `final2`, the run that produced the submitted output.csv. Source: the per-call receipts in `usage.jsonl` (cache hits are replayed replies and are not billed).
 
 - providers: anthropic
 - models: claude-haiku-5-5
 - requests (scored cases) in the run: 500
-- model calls: 1008 (1008 agent turns, 0 media descriptions); cache hits: 0
-- input tokens: 10,273,949 (of which cache read 9,282,231, cache write 989,152)
-- output tokens: 489,723 (+ thinking 0)
-- total tokens: 10,763,672; average per request: 21,527
-- estimated total cost: $0.4615; per request: $0.00092
+- model calls: 822 (822 agent turns, 0 media descriptions); cache hits: 1008
+- input tokens: 8,381,832 (of which cache read 7,591,359, cache write 788,379)
+- output tokens: 415,995 (+ thinking 0)
+- total tokens: 8,797,827; average per request: 17,596
+- estimated total cost: $0.3826; per request: $0.00077
 
 ## Per model
 
 | model | calls | cache hits | input | cache read | cache write | output | thinking | total | cost |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| claude-haiku-5-5 | 1008 | 0 | 10,273,949 | 9,282,231 | 989,152 | 489,723 | 0 | 10,763,672 | $0.4615 |
-| **total** | 1008 | 0 | 10,273,949 | 9,282,231 | 989,152 | 489,723 | 0 | 10,763,672 | $0.4615 |
+| claude-haiku-5-5 | 822 | 1008 | 8,381,832 | 7,591,359 | 788,379 | 415,995 | 0 | 8,797,827 | $0.3826 |
+| **total** | 822 | 1008 | 8,381,832 | 7,591,359 | 788,379 | 415,995 | 0 | 8,797,827 | $0.3826 |
 
 ## Prices
 
